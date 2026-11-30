@@ -1,18 +1,22 @@
-# MP3RGain for Android Desktop (Googlebooks)
+# MP3RGain for Android & Googlebooks (Material 3 Expressive)
 
-Native Android desktop port of `mp3rgui` built for Googlebooks and Android desktop windowing environments on both **ARM64 (`arm64-v8a`)** and **x86-64 (`x86_64`)**.
+Adaptive **Material 3 Expressive** Jetpack Compose edition of `mp3rgain` tailored for **Googlebooks** and Android desktop windowing, while adapting seamlessly across tablets, foldables (including **Tabletop** posture), and phones on both **ARM64 (`arm64-v8a`)** and **x86-64 (`x86_64`)**.
 
 ## Architecture
 
-- **Unmodified `mp3rgui` UI**: Reuses the shared `mp3rgui` library (`egui` + `mp3rgain` core) with zero visual or layout changes.
-- **Native OpenGL ES 3.0 Host (`android/rust`)**: Compiles `libmp3rgui_android.so` for both `aarch64-linux-android` and `x86_64-linux-android` with 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`) required on Android 15+ / Googlebook OS.
-- **Desktop Input & Windowing (`Mp3rguiSurfaceView`, `MainActivity`)**:
-  - Freeform resizable window (`1100×700 dp` default, `700×500 dp` minimum) with multi-instance support (`PROPERTY_SUPPORTS_MULTI_INSTANCE_SYSTEM_UI`).
-  - Desktop caption bar and system bar insets handling so the menu bar is never obscured, with light/dark caption bar styling matching the system theme.
-  - Mouse hover tooltips, left/right/middle click (right-click context menu on table rows), `Ctrl+Click` / `Shift+Click` / `Shift+Ctrl+Click` multi-selection, mouse wheel and trackpad scrolling, contextual system cursors (`PointerIcon`), physical keyboard shortcuts (`Ctrl+O`, `Ctrl+A`, `Delete`/`Backspace`, `Esc`, `Ctrl+C`/`X`/`V`) registered in the Keyboard Shortcuts Helper, and touchscreen support.
+- **Material 3 Expressive Jetpack Compose UI (`android/app`)**:
+  - Built with `MaterialExpressiveTheme` + `MotionScheme.expressive()`, Material You dynamic color, `SplitButtonLayout` workflow actions, `ToggleButton`, `LinearWavyProgressIndicator`, and `LoadingIndicator`.
+  - **Adaptive Navigation & Multi-Pane Workspace**: `NavigationSuiteScaffold` (`NavigationRail` on Googlebooks/tablets/foldables, `NavigationBar` on phones) paired with Jetpack **Navigation 3** (`NavDisplay` + `ListDetailSceneStrategy`) for simultaneous side-by-side Track Table + Loudness Inspector on desktop and expanded windows, plus **Predictive Back** (`NavigationBackHandler`).
+  - **Foldable Tabletop Posture**: Uses Compose `mediaQuery` (`UiMediaScope.Posture.Tabletop`) + `currentWindowAdaptiveInfoV2()` hinge bounds to place the loudness gauge & metadata above the physical hinge and A/B playback & gain controls flat below the hinge.
+  - **Media3 A/B Audio Preview**: Live `ExoPlayer` preview with `Normalized (After)` vs. `Original (Before)` ReplayGain toggle and full playback state preservation across configuration changes.
+- **Googlebook Desktop & Adaptive Tier 1 Optimizations**:
+  - Custom `GooglebookCaptionBar` honoring `WindowInsetsCompat.Type.captionBar()` and `getBoundingRects()`, enforcing a `>= 144 dp` window-controls (`-`, `□`, `×`) reserve during narrow `360 dp` freeform resizes and clamping oversized rects (`> 45%`) when maximized.
+  - Full hardware keyboard shortcuts (`Ctrl+O`, `Ctrl+Shift+O`, `Ctrl+F`, `Ctrl+A`, `Delete`, `Esc`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+G`, `Ctrl+Shift+G`, `Ctrl+Z`, `Ctrl+1..3`, `Ctrl+/`) matched 1:1 with `MainActivity.onProvideKeyboardShortcuts`, visible `2 dp` focus rings, `TooltipBox` hover labels, contextual `PointerIcon`s (`Hand`, horizontal resize splitter, grab/grabbing, busy), mouse/trackpad-scrubbable scrollbars, right-click + stationary touch long-press context menu parity, and bidirectional cross-app drag-and-drop (`FileProvider` + `requestDragAndDropPermissions`).
+- **Headless Panic-Safe Rust JNI Engine (`android/rust`)**:
+  - Drives the shared `mp3rgain` + headless `mp3rgui` multi-core worker engine without OpenGL overhead.
+  - Compiles `libmp3rgui_android.so` for both `aarch64-linux-android` and `x86_64-linux-android` with 16 KB ELF page alignment (`-Wl,-z,max-page-size=16384`) required on Android 15+ / Googlebook OS.
 - **Storage Access Framework & Drag-and-Drop (`DocumentBridge`)**:
-  - `Add Files` (`ACTION_OPEN_DOCUMENT` with multi-select), `Add Folder` / `Add Folder (with subfolders)` (`ACTION_OPEN_DOCUMENT_TREE`), cross-window drag-and-drop from the Googlebook Files app (`requestDragAndDropPermissions`), and `Open with` / `Share` audio intents.
-  - Files are staged into a folder-preserving per-window cache directory so `mp3rgain`'s lossless atomic rewrite, album folder grouping, undo, and tag handling work identically to desktop, then synced back to the original `content://` documents (preserving last-modified timestamps via `futimens` where supported).
+  - `Add Files` (`ACTION_OPEN_DOCUMENT`), `Add Folder` (`ACTION_OPEN_DOCUMENT_TREE`), cross-window drag-and-drop from Googlebook Files, and `Open with` / `Share` audio intents, syncing lossless frame edits back to original `content://` URIs while preserving timestamps via `futimens`.
 
 ## Prerequisites
 
@@ -20,25 +24,25 @@ Native Android desktop port of `mp3rgui` built for Googlebooks and Android deskt
   ```bash
   rustup target add aarch64-linux-android x86_64-linux-android
   ```
-- Android SDK (API 36, Build-Tools 36.0.0) and Android NDK r27c+ (r28+ recommended, e.g. `28.2.13676358`)
+- Android SDK (`android-37.1` compileSdk, `targetSdk 36`, Build-Tools `37.0.0`) and Android NDK r28+ (e.g. `28.2.13676358`)
 - JDK 17 or 21
 
-## Building
+## Building & Testing
 
 From the repository root:
 
 ```bash
-# Build a release APK containing both arm64-v8a and x86_64 native libraries:
 cd android
-./gradlew assembleRelease
 
-# Or build a debug APK:
-./gradlew assembleDebug
+# Run the Adaptive Tier 1 Robolectric Compose certification suite:
+./gradlew :app:testDebugUnitTest -PskipRustBuild
+
+# Build Debug or R8-optimized Release APKs (automatically compiles arm64-v8a & x86_64 Rust JNI libs):
+./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
 ```
 
-Gradle automatically invokes `android/build-rust.sh` to cross-compile `libmp3rgui_android.so` for both `arm64-v8a` and `x86_64`.
-
-To build the Rust native libraries standalone (or for a single ABI during local iteration):
+To build the Rust native libraries standalone:
 
 ```bash
 ./android/build-rust.sh --release                # Both arm64-v8a and x86_64
@@ -46,14 +50,7 @@ To build the Rust native libraries standalone (or for a single ABI during local 
 ./android/build-rust.sh --debug --abi arm64-v8a  # ARM64 only
 ```
 
-And to package an APK using pre-built `.so` files without re-invoking Cargo:
-
-```bash
-cd android
-./gradlew assembleRelease -PskipRustBuild
-```
-
-## Installing on a Googlebook or Android Desktop Emulator
+## Installing on a Googlebook or Android Device
 
 ```bash
 adb install -r android/app/build/outputs/apk/release/app-release.apk

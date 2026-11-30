@@ -1,5 +1,7 @@
 package ninja.tyna.mp3rgain
 
+import android.content.ClipData
+import android.content.ClipDescription
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -7,6 +9,7 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import android.view.DragAndDropPermissions
+import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -437,7 +440,7 @@ class DocumentBridge(private val context: Context) {
                 }
                 if (preserveTimestamp && targetMtime > 0L) {
                     try {
-                        NativeEngine.nativeSetFdMtime(descriptor.fd, targetMtime)
+                        NativeEngine.setFdMtime(descriptor.fd, targetMtime)
                     } catch (_: Exception) {
                     }
                 }
@@ -458,6 +461,17 @@ class DocumentBridge(private val context: Context) {
             }
             out.flush()
         }
+    }
+
+    /**
+     * Build a [ClipData] containing `FileProvider` `content://` URIs for cross-app
+     * drag-and-drop (`DRAG_FLAG_GLOBAL | DRAG_FLAG_GLOBAL_URI_READ`).
+     *
+     * Virtual paths (`virtual://...`, `memory://...`) or non-existent files are
+     * skipped safely so drag initiation never crashes.
+     */
+    fun buildShareableClipData(paths: List<String>): ClipData? {
+        return buildFileProviderClipData(context, paths)
     }
 
     /**
@@ -599,3 +613,55 @@ class DocumentBridge(private val context: Context) {
         return DocumentsContract.buildDocumentUri(uri.authority, parentDocId)
     }
 }
+
+/**
+ * Generates a [ClipData] containing `FileProvider` `content://` URIs for real
+ * local/staged audio files while safely skipping virtual (`virtual://`, `memory://`,
+ * `smb://`, `webdav://`, `ftp://`) or missing paths.
+ */
+internal fun buildFileProviderClipData(
+    context: Context,
+    paths: List<String>,
+    authority: String = "${context.packageName}.fileprovider",
+): ClipData? {
+    if (paths.isEmpty()) return null
+    val items = mutableListOf<Pair<Uri, String>>()
+    for (raw in paths) {
+        val trimmed = raw.trim()
+        if (
+            trimmed.isEmpty() ||
+            trimmed.contains("://") && !trimmed.startsWith("file://")
+        ) {
+            continue
+        }
+        val localPath = if (trimmed.startsWith("file://")) {
+            Uri.parse(trimmed).path ?: continue
+        } else {
+            trimmed
+        }
+        val file = File(localPath)
+        if (!file.isFile) continue
+        val uri = runCatching {
+            FileProvider.getUriForFile(context, authority, file)
+        }.getOrNull() ?: continue
+        val mime = when (file.extension.lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "m4a", "mp4" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            else -> "audio/*"
+        }
+        items += uri to mime
+    }
+    if (items.isEmpty()) return null
+    val mimeTypes = items.map { it.second }.distinct().toTypedArray()
+    val description = ClipDescription(
+        if (items.size == 1) items[0].first.lastPathSegment ?: "Audio file" else "${items.size} audio files",
+        mimeTypes,
+    )
+    val clipData = ClipData(description, ClipData.Item(items[0].first))
+    for (i in 1 until items.size) {
+        clipData.addItem(ClipData.Item(items[i].first))
+    }
+    return clipData
+}
+

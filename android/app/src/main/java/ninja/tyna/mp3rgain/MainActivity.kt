@@ -1,47 +1,38 @@
 package ninja.tyna.mp3rgain
 
 import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
-import android.content.res.Configuration
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
-import android.view.DragEvent
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.KeyboardShortcutInfo
 import android.view.Menu
-import android.view.ViewGroup
-import android.view.WindowInsetsController
-import android.widget.FrameLayout
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import java.util.Locale
+import androidx.activity.viewModels
+import ninja.tyna.mp3rgain.ui.Mp3rgainAppRoot
 
 /**
- * Main desktop window Activity for MP3RGain on Googlebooks and Android desktop
- * form factors.
+ * Adaptive Material 3 Expressive host Activity for MP3RGain on Googlebooks,
+ * tablets, foldables, and phones.
  *
- * Hosts the unmodified `mp3rgui` egui interface inside an OpenGL ES 3.0
- * [Mp3rguiSurfaceView], handles desktop windowing caption bar insets, Storage
- * Access Framework file/folder picking, cross-window drag-and-drop, audio
- * open/share intents, and Googlebook's Keyboard Shortcuts Helper.
+ * Note per `navigation-event` & `adaptive` skills:
+ * - Extends [ComponentActivity] directly without overriding `navigationEventDispatcher`
+ *   (avoiding shadow-recursion crashes).
+ * - Never suppresses configuration changes in `AndroidManifest.xml`; SAF state and
+ *   active Rust multi-core workers survive Activity recreation inside [Mp3rgainViewModel].
  */
-class MainActivity : AppCompatActivity(), Mp3rguiCallback {
+class MainActivity : ComponentActivity() {
 
     companion object {
-        private const val TAG = "mp3rgui.MainActivity"
-        private const val LIGHT_PANEL_COLOR = 0xFFF4F5F7.toInt()
-        private const val DARK_PANEL_COLOR = 0xFF17191C.toInt()
+        private const val TAG = "MP3RGain.MainActivity"
+        private const val KEY_PENDING_FOLDER_RECURSIVE = "pending_folder_recursive"
 
         private val AUDIO_MIME_TYPES = arrayOf(
             "audio/mpeg",
@@ -57,278 +48,191 @@ class MainActivity : AppCompatActivity(), Mp3rguiCallback {
         )
     }
 
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private lateinit var rootContainer: FrameLayout
-    private lateinit var surfaceView: Mp3rguiSurfaceView
-    private lateinit var documentBridge: DocumentBridge
-    private var clipboard: ClipboardManager? = null
-
-    @Volatile
-    private var nativeHandle: Long = 0L
-
+    private val viewModel: Mp3rgainViewModel by viewModels()
     private var pendingFolderRecursive: Boolean = true
 
     private val openFilesLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenMultipleDocuments()
+        ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris: List<Uri> ->
         if (uris.isEmpty()) return@registerForActivityResult
         for (uri in uris) {
-            tryTakePersistablePermission(uri, write = true)
+            tryTakePersistablePermission(uri)
         }
-        importDocumentUris(uris, recursive = false)
+        viewModel.importDocumentUris(uris, recursive = false)
     }
 
     private val openFolderLauncher = registerForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        ActivityResultContracts.OpenDocumentTree(),
     ) { treeUri: Uri? ->
         if (treeUri == null) return@registerForActivityResult
-        tryTakePersistablePermission(treeUri, write = true)
-        val recursive = pendingFolderRecursive
-        documentBridge.importTreeUriAsync(
-            treeUri = treeUri,
-            recursive = recursive,
-            onStatus = { setNativeStatus(it) },
-            onImported = { deliverStagedFiles(it) },
-        )
+        tryTakePersistablePermission(treeUri)
+        viewModel.importTreeUri(treeUri, recursive = pendingFolderRecursive)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        // Respect system bars and Googlebook's desktop caption bar so the top
-        // menu bar (`File | Analysis | Modify Gain | Language | Help`) is never
-        // obscured by window chrome.
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Allow full edge-to-edge rendering into cutout & navigation bar regions
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        }
+        window.isNavigationBarContrastEnforced = false
 
-        clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-        documentBridge = DocumentBridge(applicationContext)
+        pendingFolderRecursive =
+            savedInstanceState?.getBoolean(KEY_PENDING_FOLDER_RECURSIVE, true) ?: true
 
-        val darkMode = isNightMode(resources.configuration)
-        val density = resources.displayMetrics.density
-        val localeTag = currentLocaleTag(resources.configuration)
+        val locale = resources.configuration.locales.let {
+            if (!it.isEmpty) it.get(0) else java.util.Locale.getDefault()
+        }
+        viewModel.onLocaleChanged(locale.toLanguageTag())
 
-        nativeHandle = NativeEngine.nativeCreate(
-            callback = this,
-            filesDir = filesDir.absolutePath,
-            stagedRoot = documentBridge.stagedRoot.absolutePath,
-            localeTag = localeTag,
-            darkMode = darkMode,
-            density = density,
-        )
-
-        rootContainer = FrameLayout(this).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setBackgroundColor(if (darkMode) DARK_PANEL_COLOR else LIGHT_PANEL_COLOR)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
         }
 
-        surfaceView = Mp3rguiSurfaceView(
-            context = this,
-            nativeHandleProvider = { nativeHandle },
-            onFilesDropped = { handleDroppedEvent(it) },
-        ).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
+        setContent {
+            Mp3rgainAppRoot(
+                viewModel = viewModel,
+                onAddFiles = {
+                    runCatching { openFilesLauncher.launch(AUDIO_MIME_TYPES) }
+                        .onFailure { e -> Log.e(TAG, "Failed to launch file picker", e) }
+                },
+                onAddFolder = { recursive ->
+                    pendingFolderRecursive = recursive
+                    runCatching { openFolderLauncher.launch(null) }
+                        .onFailure { e -> Log.e(TAG, "Failed to launch folder picker", e) }
+                },
+                onRequestDropPermissions = { dragEvent ->
+                    runCatching { requestDragAndDropPermissions(dragEvent) }.getOrNull()
+                },
             )
         }
-
-        rootContainer.addView(surfaceView)
-        setContentView(rootContainer)
-
-        ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
-            val insets = windowInsets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or
-                    WindowInsetsCompat.Type.captionBar() or
-                    WindowInsetsCompat.Type.displayCutout()
-            )
-            view.setPadding(insets.left, insets.top, insets.right, insets.bottom)
-            windowInsets
-        }
-        ViewCompat.requestApplyInsets(rootContainer)
-        applyCaptionBarTheme(darkMode)
-
-        handleIncomingIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIncomingIntent(intent)
     }
 
-    override fun onResume() {
-        super.onResume()
-        surfaceView.onResume()
-        surfaceView.requestFocus()
-        surfaceView.requestRender()
-    }
-
-    override fun onPause() {
-        surfaceView.cancelScheduledRepaints()
-        val handle = nativeHandle
-        if (handle != 0L) {
-            NativeEngine.nativeSaveState(handle)
-        }
-        surfaceView.onPause()
-        super.onPause()
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_PENDING_FOLDER_RECURSIVE, pendingFolderRecursive)
     }
 
     override fun onStop() {
-        val handle = nativeHandle
-        if (handle != 0L) {
-            NativeEngine.nativeSaveState(handle)
-        }
+        viewModel.saveState()
         super.onStop()
     }
 
-    override fun onDestroy() {
-        surfaceView.cancelScheduledRepaints()
-        val handle = nativeHandle
-        nativeHandle = 0L
-        surfaceView.onPause()
-        if (handle != 0L) {
-            NativeEngine.nativeDestroy(handle)
-        }
-        documentBridge.shutdown()
-        super.onDestroy()
-    }
-
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        val darkMode = isNightMode(newConfig)
-        rootContainer.setBackgroundColor(if (darkMode) DARK_PANEL_COLOR else LIGHT_PANEL_COLOR)
-        applyCaptionBarTheme(darkMode)
-
-        val handle = nativeHandle
-        if (handle != 0L) {
-            NativeEngine.nativeOnThemeChanged(handle, darkMode)
-            NativeEngine.nativeOnLocaleChanged(handle, currentLocaleTag(newConfig))
-            surfaceView.updateDensity(resources.displayMetrics.density)
-            surfaceView.requestRender()
-        }
-    }
-
+    /**
+     * Exposes all keyboard shortcuts to the system Keyboard Shortcut Helper (`Search + /`
+     * on Googlebooks, `Meta + /` on Android Desktop) with strict 1:1 parity against
+     * `Mp3rgainAdaptiveShell`'s `onPreviewKeyEvent` / `onKeyEvent` handlers.
+     */
     override fun onProvideKeyboardShortcuts(
         data: MutableList<KeyboardShortcutGroup>,
         menu: Menu?,
         deviceId: Int,
     ) {
-        val shortcuts = listOf(
-            KeyboardShortcutInfo(
-                getString(R.string.shortcut_add_files),
-                KeyEvent.KEYCODE_O,
-                KeyEvent.META_CTRL_ON,
-            ),
-            KeyboardShortcutInfo(
-                getString(R.string.shortcut_select_all),
-                KeyEvent.KEYCODE_A,
-                KeyEvent.META_CTRL_ON,
-            ),
-            KeyboardShortcutInfo(
-                getString(R.string.shortcut_remove_selected),
-                KeyEvent.KEYCODE_FORWARD_DEL,
-                0,
-            ),
-            KeyboardShortcutInfo(
-                getString(R.string.shortcut_clear_selection),
-                KeyEvent.KEYCODE_ESCAPE,
-                0,
+        val fileGroup = KeyboardShortcutGroup(
+            getString(R.string.shortcuts_group_file),
+            listOf(
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_add_files),
+                    KeyEvent.KEYCODE_O,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_add_folder),
+                    KeyEvent.KEYCODE_O,
+                    KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_search),
+                    KeyEvent.KEYCODE_F,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_select_all),
+                    KeyEvent.KEYCODE_A,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_remove_selected),
+                    KeyEvent.KEYCODE_FORWARD_DEL,
+                    0,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_clear_selection),
+                    KeyEvent.KEYCODE_ESCAPE,
+                    0,
+                ),
             ),
         )
-        data.add(KeyboardShortcutGroup(getString(R.string.shortcuts_group_file), shortcuts))
-    }
 
-    // --- Mp3rguiCallback (invoked from Rust via JNI) ---
+        val gainGroup = KeyboardShortcutGroup(
+            getString(R.string.shortcuts_group_gain),
+            listOf(
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_track_analysis),
+                    KeyEvent.KEYCODE_R,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_album_analysis),
+                    KeyEvent.KEYCODE_R,
+                    KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_apply_track),
+                    KeyEvent.KEYCODE_G,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_apply_album),
+                    KeyEvent.KEYCODE_G,
+                    KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_undo_gain),
+                    KeyEvent.KEYCODE_Z,
+                    KeyEvent.META_CTRL_ON,
+                ),
+            ),
+        )
 
-    override fun onRequestRepaint(delayMs: Long) {
-        surfaceView.scheduleRepaint(delayMs)
-    }
+        val navGroup = KeyboardShortcutGroup(
+            getString(R.string.shortcuts_group_navigation),
+            listOf(
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_nav_workspace),
+                    KeyEvent.KEYCODE_1,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_nav_albums),
+                    KeyEvent.KEYCODE_2,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.shortcut_nav_settings),
+                    KeyEvent.KEYCODE_3,
+                    KeyEvent.META_CTRL_ON,
+                ),
+                KeyboardShortcutInfo(
+                    getString(R.string.cd_keyboard_shortcuts),
+                    KeyEvent.KEYCODE_SLASH,
+                    KeyEvent.META_CTRL_ON,
+                ),
+            ),
+        )
 
-    override fun onSetCursorIcon(pointerIconType: Int) {
-        surfaceView.updateCursorIcon(pointerIconType)
-    }
-
-    override fun onOpenUrl(url: String) {
-        uiHandler.post {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to open URL: $url", e)
-            }
-        }
-    }
-
-    override fun onSetClipboardText(text: String) {
-        uiHandler.post {
-            try {
-                clipboard?.setPrimaryClip(ClipData.newPlainText("mp3rgain", text))
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to set clipboard text", e)
-            }
-        }
-    }
-
-    override fun onCloseWindow() {
-        uiHandler.post { finish() }
-    }
-
-    override fun onSetImeVisible(visible: Boolean) {
-        surfaceView.updateImeVisibility(visible)
-    }
-
-    override fun onPickFiles() {
-        uiHandler.post {
-            try {
-                openFilesLauncher.launch(AUDIO_MIME_TYPES)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to launch file picker", e)
-                setNativeStatus("Could not open file picker: ${e.message}")
-            }
-        }
-    }
-
-    override fun onPickFolder(recursive: Boolean) {
-        uiHandler.post {
-            pendingFolderRecursive = recursive
-            try {
-                openFolderLauncher.launch(null)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to launch folder picker", e)
-                setNativeStatus("Could not open folder picker: ${e.message}")
-            }
-        }
-    }
-
-    override fun onRevealInFileManager(stagedPath: String): String? {
-        return documentBridge.revealInFileManager(stagedPath)
-    }
-
-    override fun onSyncModifiedFile(stagedPath: String, preserveTimestamp: Boolean): String? {
-        return documentBridge.syncBackFile(stagedPath, preserveTimestamp)
-    }
-
-    override fun onFilesRemoved(stagedPaths: Array<String>) {
-        documentBridge.removeStagedFiles(stagedPaths)
-    }
-
-    // --- File ingestion (Drag & Drop, SAF, Open-with intents) ---
-
-    private fun handleDroppedEvent(dragEvent: DragEvent) {
-        val permissions = try {
-            requestDragAndDropPermissions(dragEvent)
-        } catch (e: Exception) {
-            Log.w(TAG, "requestDragAndDropPermissions failed", e)
-            null
-        }
-        documentBridge.retainDropPermissions(permissions)
-
-        val clipData = dragEvent.clipData ?: return
-        val uris = extractUrisFromClipData(clipData)
-        if (uris.isNotEmpty()) {
-            importDocumentUris(uris, recursive = true)
-        }
+        data.add(fileGroup)
+        data.add(gainGroup)
+        data.add(navGroup)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -336,7 +240,7 @@ class MainActivity : AppCompatActivity(), Mp3rguiCallback {
         val uris = mutableListOf<Uri>()
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                intent.data?.let { uris.add(it) }
+                intent.data?.let(uris::add)
                 intent.clipData?.let { uris.addAll(extractUrisFromClipData(it)) }
             }
             Intent.ACTION_SEND -> {
@@ -346,7 +250,7 @@ class MainActivity : AppCompatActivity(), Mp3rguiCallback {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
-                extra?.let { uris.add(it) }
+                extra?.let(uris::add)
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 val extras = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -360,7 +264,7 @@ class MainActivity : AppCompatActivity(), Mp3rguiCallback {
         }
         val unique = uris.distinct()
         if (unique.isNotEmpty()) {
-            importDocumentUris(unique, recursive = true)
+            viewModel.importDocumentUris(unique, recursive = true)
         }
     }
 
@@ -386,66 +290,12 @@ class MainActivity : AppCompatActivity(), Mp3rguiCallback {
         return uris.distinct()
     }
 
-    private fun importDocumentUris(uris: List<Uri>, recursive: Boolean) {
-        documentBridge.importDocumentUrisAsync(
-            uris = uris,
-            recursive = recursive,
-            onStatus = { setNativeStatus(it) },
-            onImported = { deliverStagedFiles(it) },
-        )
-    }
-
-    private fun deliverStagedFiles(files: List<DocumentBridge.StagedFile>) {
-        val handle = nativeHandle
-        if (handle == 0L || files.isEmpty()) return
-        val staged = Array(files.size) { files[it].stagedPath }
-        val display = Array(files.size) { files[it].displayPath }
-        NativeEngine.nativeAddStagedFiles(handle, staged, display)
-        surfaceView.scheduleRepaint(0)
-    }
-
-    private fun setNativeStatus(message: String) {
-        val handle = nativeHandle
-        if (handle == 0L) return
-        NativeEngine.nativeSetStatusMessage(handle, message)
-        surfaceView.scheduleRepaint(0)
-    }
-
-    private fun tryTakePersistablePermission(uri: Uri, write: Boolean) {
-        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
-            if (write) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0
+    private fun tryTakePersistablePermission(uri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         try {
             contentResolver.takePersistableUriPermission(uri, flags)
         } catch (_: SecurityException) {
-            // Transient permissions granted by the picker still last for this Activity's lifetime.
+            // Transient picker URI permission still applies for the session.
         }
-    }
-
-    private fun applyCaptionBarTheme(darkMode: Boolean) {
-        val controller = window.insetsController ?: return
-        val lightBarMask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-            WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS or
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-                WindowInsetsController.APPEARANCE_LIGHT_CAPTION_BARS
-            } else {
-                0
-            }
-        val appearance = if (darkMode) 0 else lightBarMask
-        controller.setSystemBarsAppearance(appearance, lightBarMask)
-        @Suppress("DEPRECATION")
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
-            window.statusBarColor = Color.TRANSPARENT
-            window.navigationBarColor = Color.TRANSPARENT
-        }
-    }
-
-    private fun isNightMode(config: Configuration): Boolean {
-        return (config.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-    }
-
-    private fun currentLocaleTag(config: Configuration): String {
-        val locales = config.locales
-        val primary = if (!locales.isEmpty) locales.get(0) else Locale.getDefault()
-        return primary.toLanguageTag()
     }
 }

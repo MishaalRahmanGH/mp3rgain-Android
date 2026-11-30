@@ -1,109 +1,205 @@
-//! Android desktop (Googlebook) JNI entry point for `mp3rgui`.
+//! Android desktop (Googlebook) JNI engine for MP3RGain.
 //!
-//! Each Android `Activity` instance creates its own [`AndroidAppHost`] so
-//! multi-instance desktop windows run independently. Rendering runs on Android's
-//! `GLSurfaceView` GL thread via OpenGL ES 3.0 + [`egui_glow::Painter`]; input
-//! events from mouse, trackpad, keyboard, touch, and cross-window drag-and-drop
-//! arrive on the UI thread into a lock-light queue and trigger on-demand renders.
+//! Drives [`mp3rgui::app::Mp3rgainApp`] headlessly and exposes structured JSON
+//! snapshots + typed command entry points to the Jetpack Compose Material 3
+//! Expressive UI via `Mp3rgainViewModel`.
 
 mod bridge;
-mod gl;
-mod keys;
 mod storage;
 
 use bridge::AndroidBridge;
-use egui::{
-    Color32, CursorIcon, Event, HoveredFile, Modifiers, MouseWheelUnit, OutputCommand,
-    PointerButton, Pos2, RawInput, Rect, Theme, TouchDeviceId, TouchId, TouchPhase, Vec2,
-    ViewportCommand, ViewportId, ViewportInfo,
-};
-use gl::TextureMirror;
-use jni::objects::{JClass, JObject, JObjectArray, JString};
-use jni::sys::{jboolean, jfloat, jint, jlong, JNI_TRUE};
+use jni::objects::{JClass, JIntArray, JObject, JObjectArray, JString};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use mp3rgui::app::Mp3rgainApp;
+use mp3rgain::replaygain::{AnalysisMode, AudioFileType};
+use mp3rgain::{read_album_tags, AlbumLabel, Channel, TagLayout};
+use mp3rgui::app::{AlbumGrouping, ClickMode, FileEntry, FileStatus, Mp3rgainApp, SortColumn};
+use mp3rgui::platform::PlatformBridge;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Once, RwLock};
 
 static LOGGER_INIT: Once = Once::new();
 
-const AUTO_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_IMPORT_BATCH: i32 = 100_000;
 
-struct PendingInput {
-    events: Vec<Event>,
-    modifiers: Modifiers,
-    focused: bool,
-    system_theme: Theme,
-    drag_hovering: bool,
-    pending_staged_files: Vec<(PathBuf, String)>,
-    pending_status_message: Option<String>,
-    locale_changed: bool,
-    screen_size_px: [u32; 2],
-    density: f32,
-    pointer_pos_points: Option<Pos2>,
-    active_touch_id: Option<u64>,
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedAudioMeta {
+    album: Option<String>,
+    album_artist: Option<String>,
+    artist: Option<String>,
+    musicbrainz_album_id: Option<String>,
+    disc: Option<u64>,
+    track: Option<u64>,
+    size_bytes: u64,
+    container: &'static str,
 }
 
-impl PendingInput {
-    fn new(dark_mode: bool, density: f32) -> Self {
-        Self {
-            events: Vec::new(),
-            modifiers: Modifiers::default(),
-            focused: true,
-            system_theme: if dark_mode { Theme::Dark } else { Theme::Light },
-            drag_hovering: false,
-            pending_staged_files: Vec::new(),
-            pending_status_message: None,
-            locale_changed: false,
-            screen_size_px: [1100, 700],
-            density: density.max(0.5),
-            pointer_pos_points: None,
-            active_touch_id: None,
-        }
-    }
-
-    fn px_to_points(&self, x_px: f32, y_px: f32) -> Pos2 {
-        let ppp = self.density.max(0.5);
-        Pos2::new(x_px / ppp, y_px / ppp)
-    }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredTagPairDto<'a> {
+    key: &'a str,
+    value: &'a str,
 }
 
-struct RenderState {
-    app: Mp3rgainApp,
-    painter: Option<egui_glow::Painter>,
-    texture_mirror: TextureMirror,
-    last_cursor: CursorIcon,
-    last_ime_visible: bool,
-    last_save: Instant,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FileRowDto<'a> {
+    index: usize,
+    staged_path: String,
+    filename: &'a str,
+    display_path: String,
+    directory: String,
+    selected: bool,
+    status_kind: &'static str,
+    status_label: String,
+    status_detail: Option<String>,
+    volume: Option<f64>,
+    clipping: bool,
+    track_gain: Option<f64>,
+    track_clip: bool,
+    album_volume: Option<f64>,
+    album_gain: Option<f64>,
+    album_clip: bool,
+    album_label: Option<&'a str>,
+    bitrate_kbps: Option<f64>,
+    bitrate_mode: &'static str,
+    stored_tag_format: Option<&'static str>,
+    stored_track_gain: Option<&'a str>,
+    stored_tags: Vec<StoredTagPairDto<'a>>,
+    applied_db: f64,
+    analyzed: bool,
+    meta: Option<CachedAudioMeta>,
 }
 
-struct AndroidAppHost {
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsDto {
+    target_volume: f64,
+    analysis_mode: String,
+    album_grouping: String,
+    prevent_clipping: bool,
+    preserve_timestamp: bool,
+    wrap: bool,
+    dry_run: bool,
+    use_stored_tags: bool,
+    tag_layout: String,
+    show_filename_only: bool,
+    ui_language: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LanguageOptionDto<'a> {
+    code: &'a str,
+    native_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineSnapshotDto<'a> {
+    version: &'static str,
+    files: Vec<FileRowDto<'a>>,
+    total_files: usize,
+    selected_count: usize,
+    is_processing: bool,
+    active_worker: Option<&'static str>,
+    progress: f32,
+    status_message: &'a str,
+    sort_column: Option<&'static str>,
+    sort_descending: bool,
+    volume_header: String,
+    album_volume_header: String,
+    unit_label: &'static str,
+    reference_db: f64,
+    settings: SettingsDto,
+    languages: Vec<LanguageOptionDto<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AlbumGroupDto {
+    label: String,
+    merged_releases: bool,
+    track_count: usize,
+    analyzed_count: usize,
+    clipping_count: usize,
+    album_gain_db: Option<f64>,
+    album_volume: Option<f64>,
+    file_indices: Vec<usize>,
+    sample_tracks: Vec<String>,
+}
+
+struct AndroidEngineHost {
     egui_ctx: egui::Context,
     bridge: Arc<AndroidBridge>,
     files_dir: PathBuf,
-    start_time: Instant,
-    input: Mutex<PendingInput>,
-    render: Mutex<RenderState>,
+    app: Mutex<Mp3rgainApp>,
+    meta_cache: Arc<RwLock<HashMap<PathBuf, CachedAudioMeta>>>,
     destroyed: AtomicBool,
 }
 
-impl AndroidAppHost {
-    fn save_now(&self) {
-        if let Ok(state) = self.render.lock() {
-            let settings = state.app.settings_snapshot();
-            storage::save_settings(&self.files_dir, &settings);
-            storage::save_egui_memory(&self.files_dir, &self.egui_ctx);
+impl AndroidEngineHost {
+    fn save_now(&self, app: &Mp3rgainApp) {
+        let settings = app.settings_snapshot();
+        storage::save_settings(&self.files_dir, &settings);
+    }
+
+    fn spawn_metadata_probe(&self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
         }
+        let cache = Arc::clone(&self.meta_cache);
+        let bridge = Arc::clone(&self.bridge);
+        std::thread::spawn(move || {
+            let mut inserted_any = false;
+            for path in paths {
+                let already_cached = cache
+                    .read()
+                    .ok()
+                    .is_some_and(|map| map.contains_key(&path));
+                if already_cached {
+                    continue;
+                }
+                let tags = read_album_tags(&path).unwrap_or_default();
+                let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let container = match AudioFileType::from_path(&path) {
+                    AudioFileType::Mp3 => "MP3",
+                    AudioFileType::Aac => "MP4/AAC",
+                    AudioFileType::Adts => "AAC (ADTS)",
+                    _ => "Audio",
+                };
+                let entry = CachedAudioMeta {
+                    album: tags.album,
+                    album_artist: tags.album_artist,
+                    artist: tags.artist,
+                    musicbrainz_album_id: tags.musicbrainz_album_id,
+                    disc: tags.disc,
+                    track: tags.track,
+                    size_bytes,
+                    container,
+                };
+                if let Ok(mut map) = cache.write() {
+                    map.insert(path, entry);
+                    inserted_any = true;
+                }
+            }
+            if inserted_any {
+                bridge.notify_dirty();
+            }
+        });
     }
 }
 
-unsafe fn host_from_handle<'a>(handle: jlong) -> Option<&'a Arc<AndroidAppHost>> {
+unsafe fn host_from_handle<'a>(handle: jlong) -> Option<&'a Arc<AndroidEngineHost>> {
     if handle == 0 {
         return None;
     }
-    let ptr = handle as *const Arc<AndroidAppHost>;
+    let ptr = handle as *const Arc<AndroidEngineHost>;
     let host = &*ptr;
     if host.destroyed.load(Ordering::Acquire) {
         None
@@ -112,785 +208,860 @@ unsafe fn host_from_handle<'a>(handle: jlong) -> Option<&'a Arc<AndroidAppHost>>
     }
 }
 
-fn jstring_to_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> String {
-    env.get_string(s).map(|js| js.into()).unwrap_or_default()
+fn jstring_to_string(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
+    let res = env.get_string(s).ok().map(|js| js.into());
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+        return None;
+    }
+    res
+}
+
+fn throw_illegal_arg(env: &mut JNIEnv<'_>, msg: &str) {
+    if env.exception_check().unwrap_or(false) {
+        return;
+    }
+    let _ = env.throw_new("java/lang/IllegalArgumentException", msg);
+}
+
+fn analysis_mode_to_id(mode: AnalysisMode) -> &'static str {
+    match mode {
+        AnalysisMode::Rg1 => "rg1",
+        AnalysisMode::Rg2 => "rg2",
+        AnalysisMode::R128 => "r128",
+        _ => "rg1",
+    }
+}
+
+fn analysis_mode_from_id(id: &str) -> AnalysisMode {
+    match id {
+        "rg2" => AnalysisMode::Rg2,
+        "r128" => AnalysisMode::R128,
+        _ => AnalysisMode::Rg1,
+    }
+}
+
+fn album_grouping_to_id(g: AlbumGrouping) -> &'static str {
+    match g {
+        AlbumGrouping::Folder => "folder",
+        AlbumGrouping::Tag => "tag",
+        AlbumGrouping::Single => "single",
+    }
+}
+
+fn album_grouping_from_id(id: &str) -> AlbumGrouping {
+    match id {
+        "tag" => AlbumGrouping::Tag,
+        "single" => AlbumGrouping::Single,
+        _ => AlbumGrouping::Folder,
+    }
+}
+
+fn tag_layout_to_id(layout: TagLayout) -> &'static str {
+    match layout {
+        TagLayout::Split => "split",
+        TagLayout::Ape => "ape",
+        TagLayout::Id3v2 => "id3v2",
+    }
+}
+
+fn tag_layout_from_id(id: &str) -> TagLayout {
+    match id {
+        "ape" => TagLayout::Ape,
+        "id3v2" => TagLayout::Id3v2,
+        _ => TagLayout::Split,
+    }
+}
+
+fn sort_column_to_id(col: SortColumn) -> &'static str {
+    match col {
+        SortColumn::Filename => "filename",
+        SortColumn::Volume => "volume",
+        SortColumn::TrackGain => "track_gain",
+        SortColumn::AlbumVolume => "album_volume",
+        SortColumn::AlbumGain => "album_gain",
+        SortColumn::Bitrate => "bitrate",
+        SortColumn::BitrateMode => "bitrate_mode",
+        SortColumn::Status => "status",
+    }
+}
+
+fn sort_column_from_code(code: jint) -> Option<SortColumn> {
+    match code {
+        0 => Some(SortColumn::Filename),
+        1 => Some(SortColumn::Volume),
+        2 => Some(SortColumn::TrackGain),
+        3 => Some(SortColumn::AlbumVolume),
+        4 => Some(SortColumn::AlbumGain),
+        5 => Some(SortColumn::Bitrate),
+        6 => Some(SortColumn::BitrateMode),
+        7 => Some(SortColumn::Status),
+        _ => None,
+    }
+}
+
+fn status_kind_and_detail(status: &FileStatus) -> (&'static str, Option<String>) {
+    match status {
+        FileStatus::Pending => ("pending", None),
+        FileStatus::Analyzing => ("analyzing", None),
+        FileStatus::Analyzed => ("analyzed", None),
+        FileStatus::Applying => ("applying", None),
+        FileStatus::Undoing => ("undoing", None),
+        FileStatus::Done => ("done", None),
+        FileStatus::DoneFromTags => ("done_from_tags", None),
+        FileStatus::DoneWithUnparsed(n) => (
+            "warning",
+            Some(format!(
+                "{n} AAC frame(s) could not be parsed and kept their original gain."
+            )),
+        ),
+        FileStatus::NoChangesToUndo => ("no_changes", None),
+        FileStatus::DryRunPredicted { .. } => ("dry_run", None),
+        FileStatus::Error(msg) => ("error", Some(msg.clone())),
+    }
+}
+
+fn build_file_row<'a>(
+    idx: usize,
+    file: &'a FileEntry,
+    selected: bool,
+    target_volume: f64,
+    mode: AnalysisMode,
+    meta_map: &HashMap<PathBuf, CachedAudioMeta>,
+) -> FileRowDto<'a> {
+    let display_path_cow = file.display_path();
+    let display_path = display_path_cow.into_owned();
+    let directory = display_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default();
+    let d = file.display(target_volume, mode);
+    let (status_kind, status_detail) = status_kind_and_detail(&file.status);
+
+    let (stored_tag_format, stored_track_gain, stored_tags) = match file.stored_tags.as_ref() {
+        None => (None, None, Vec::new()),
+        Some(view) if view.is_empty() => (Some(view.format()), None, Vec::new()),
+        Some(view) => {
+            let tags = &view.tags;
+            let (undo_key, minmax_key) = tags.source.undo_minmax_keys();
+            let mut pairs = Vec::new();
+            for (k, val) in [
+                (mp3rgain::TAG_REPLAYGAIN_TRACK_GAIN, tags.track_gain.as_deref()),
+                (mp3rgain::TAG_REPLAYGAIN_TRACK_PEAK, tags.track_peak.as_deref()),
+                (mp3rgain::TAG_REPLAYGAIN_ALBUM_GAIN, tags.album_gain.as_deref()),
+                (mp3rgain::TAG_REPLAYGAIN_ALBUM_PEAK, tags.album_peak.as_deref()),
+                (mp3rgain::TAG_REPLAYGAIN_ALGORITHM, tags.algorithm.as_deref()),
+                (undo_key, tags.undo.as_deref()),
+                (minmax_key, tags.minmax.as_deref()),
+                (mp3rgain::TAG_MP3GAIN_ALBUM_MINMAX, tags.album_minmax.as_deref()),
+            ] {
+                if let Some(v) = val {
+                    pairs.push(StoredTagPairDto { key: k, value: v });
+                }
+            }
+            (Some(view.format()), tags.track_gain.as_deref(), pairs)
+        }
+    };
+
+    FileRowDto {
+        index: idx,
+        staged_path: file.path.to_string_lossy().into_owned(),
+        filename: &file.filename,
+        display_path,
+        directory,
+        selected,
+        status_kind,
+        status_label: file.status.label(),
+        status_detail,
+        volume: d.volume,
+        clipping: d.clipping,
+        track_gain: d.track_gain,
+        track_clip: d.track_clip,
+        album_volume: d.album_volume,
+        album_gain: d.album_gain,
+        album_clip: d.album_clip,
+        album_label: file.album_label.as_deref(),
+        bitrate_kbps: file.bitrate.map(|b| b.kbps),
+        bitrate_mode: file.bitrate_mode_label(),
+        stored_tag_format,
+        stored_track_gain,
+        stored_tags,
+        applied_db: file.applied_db,
+        analyzed: file.is_analyzed(),
+        meta: meta_map.get(&file.path).cloned(),
+    }
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeCreate(
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeCreateInternal(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     callback: JObject<'_>,
     files_dir: JString<'_>,
     staged_root: JString<'_>,
     locale_tag: JString<'_>,
-    dark_mode: jboolean,
-    density: jfloat,
 ) -> jlong {
-    LOGGER_INIT.call_once(|| {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
-                .with_tag("mp3rgui"),
-        );
-    });
+    let result = catch_unwind(AssertUnwindSafe(|| -> jlong {
+        LOGGER_INIT.call_once(|| {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(log::LevelFilter::Info)
+                    .with_tag("mp3rgain"),
+            );
+        });
 
-    let files_dir_path = PathBuf::from(jstring_to_string(&mut env, &files_dir));
-    let staged_root_path = PathBuf::from(jstring_to_string(&mut env, &staged_root));
-    let locale = jstring_to_string(&mut env, &locale_tag);
-
-    storage::install_panic_hook(&files_dir_path);
-    if !locale.is_empty() {
-        mp3rgui::platform::set_system_locale_override(locale);
-    }
-
-    let Ok(vm) = env.get_java_vm() else {
-        log::error!("Failed to get JavaVM");
-        return 0;
-    };
-    let Ok(callback_ref) = env.new_global_ref(callback) else {
-        log::error!("Failed to create global ref for Mp3rguiBridge");
-        return 0;
-    };
-
-    let bridge = Arc::new(AndroidBridge::new(vm, callback_ref, staged_root_path));
-    let egui_ctx = egui::Context::default();
-    egui_ctx.set_os(egui::os::OperatingSystem::Android);
-
-    let bridge_for_repaint = Arc::clone(&bridge);
-    egui_ctx.set_request_repaint_callback(move |info| {
-        let delay_ms = if info.delay.is_zero() {
-            0
-        } else {
-            info.delay.as_millis().min(i64::MAX as u128) as i64
+        let Some(files_dir_str) = jstring_to_string(&mut env, &files_dir) else {
+            throw_illegal_arg(&mut env, "filesDir must not be null");
+            return 0;
         };
-        bridge_for_repaint.request_repaint(delay_ms);
-    });
-
-    mp3rgui::platform::install_bridge(
-        &egui_ctx,
-        Arc::clone(&bridge) as Arc<dyn mp3rgui::platform::PlatformBridge>,
-    );
-
-    storage::load_egui_memory(&files_dir_path, &egui_ctx);
-    let settings = storage::load_settings(&files_dir_path);
-    let app = Mp3rgainApp::new_with_settings(&egui_ctx, settings);
-
-    let host = Arc::new(AndroidAppHost {
-        egui_ctx,
-        bridge,
-        files_dir: files_dir_path,
-        start_time: Instant::now(),
-        input: Mutex::new(PendingInput::new(dark_mode == JNI_TRUE, density)),
-        render: Mutex::new(RenderState {
-            app,
-            painter: None,
-            texture_mirror: TextureMirror::default(),
-            last_cursor: CursorIcon::Default,
-            last_ime_visible: false,
-            last_save: Instant::now(),
-        }),
-        destroyed: AtomicBool::new(false),
-    });
-
-    Box::into_raw(Box::new(host)) as jlong
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnSurfaceCreated(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let Ok(mut state) = host.render.lock() else {
-        return;
-    };
-
-    // Drop any previous painter from a lost EGL context before creating the new
-    // one on the fresh GLES 3.0 context, then replay active textures so the
-    // font atlas is immediately available.
-    state.painter = None;
-    let gl = gl::create_glow_context();
-    match egui_glow::Painter::new(gl, "", None, true) {
-        Ok(mut painter) => {
-            state.texture_mirror.replay_into(&mut painter);
-            state.painter = Some(painter);
-            log::info!("egui_glow Painter initialized on Android GLES surface");
-        }
-        Err(err) => {
-            log::error!("Failed to initialize egui_glow Painter: {err}");
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnSurfaceChanged(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    width: jint,
-    height: jint,
-    density: jfloat,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        input.screen_size_px = [width.max(1) as u32, height.max(1) as u32];
-        if density > 0.0 {
-            input.density = density;
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnDrawFrame(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let Ok(mut state) = host.render.lock() else {
-        return;
-    };
-
-    let (
-        events,
-        modifiers,
-        focused,
-        system_theme,
-        drag_hovering,
-        staged_files,
-        status_message,
-        locale_changed,
-        screen_size_px,
-        density,
-    ) = {
-        let Ok(mut input) = host.input.lock() else {
-            return;
+        let Some(staged_root_str) = jstring_to_string(&mut env, &staged_root) else {
+            throw_illegal_arg(&mut env, "stagedRoot must not be null");
+            return 0;
         };
-        (
-            std::mem::take(&mut input.events),
-            input.modifiers,
-            input.focused,
-            input.system_theme,
-            input.drag_hovering,
-            std::mem::take(&mut input.pending_staged_files),
-            input.pending_status_message.take(),
-            std::mem::take(&mut input.locale_changed),
-            input.screen_size_px,
-            input.density.max(0.5),
-        )
-    };
+        let locale = jstring_to_string(&mut env, &locale_tag).unwrap_or_default();
 
-    if locale_changed {
-        state.app.refresh_system_locale(&host.egui_ctx);
-    }
+        let files_dir_path = PathBuf::from(files_dir_str);
+        let staged_root_path = PathBuf::from(staged_root_str);
 
-    if let Some(msg) = status_message {
-        state.app.status_message = msg;
-    }
-
-    if !staged_files.is_empty() {
-        let mut paths = Vec::with_capacity(staged_files.len());
-        for (staged, display) in staged_files {
-            host.bridge.register_staged(&staged, display);
-            paths.push(staged);
+        storage::install_panic_hook(&files_dir_path);
+        if !locale.is_empty() {
+            mp3rgui::platform::set_system_locale_override(locale);
         }
-        state.app.add_files(paths);
-    }
 
-    let max_texture_side = state.painter.as_ref().map(|p| p.max_texture_side());
-    let screen_points = Vec2::new(
-        screen_size_px[0] as f32 / density,
-        screen_size_px[1] as f32 / density,
-    );
-    let screen_rect = Rect::from_min_size(Pos2::ZERO, screen_points);
-
-    let mut raw_input = RawInput {
-        viewport_id: ViewportId::ROOT,
-        screen_rect: Some(screen_rect),
-        max_texture_side,
-        time: Some(host.start_time.elapsed().as_secs_f64()),
-        modifiers,
-        events,
-        hovered_files: if drag_hovering {
-            vec![HoveredFile::default()]
-        } else {
-            Vec::new()
-        },
-        dropped_files: Vec::new(),
-        focused,
-        system_theme: Some(system_theme),
-        ..Default::default()
-    };
-    raw_input.viewports.insert(
-        ViewportId::ROOT,
-        ViewportInfo {
-            native_pixels_per_point: Some(density),
-            inner_rect: Some(screen_rect),
-            focused: Some(focused),
-            ..Default::default()
-        },
-    );
-
-    let full_output = host.egui_ctx.run(raw_input, |ctx| {
-        state.app.update_ui(ctx);
-    });
-
-    // Handle viewport commands (e.g. File > Exit) and scheduled repaints.
-    if let Some(viewport) = full_output.viewport_output.get(&ViewportId::ROOT) {
-        for cmd in &viewport.commands {
-            if matches!(cmd, ViewportCommand::Close) {
-                host.bridge.close_window();
-            }
+        let Ok(vm) = env.get_java_vm() else {
+            log::error!("Failed to get JavaVM");
+            return 0;
+        };
+        if callback.is_null() {
+            throw_illegal_arg(&mut env, "callback must not be null");
+            return 0;
         }
-        if viewport.repaint_delay < Duration::from_secs(3600) {
-            let delay_ms = viewport.repaint_delay.as_millis().min(i64::MAX as u128) as i64;
-            host.bridge.request_repaint(delay_ms);
-        }
-    }
+        let Ok(callback_ref) = env.new_global_ref(callback) else {
+            log::error!("Failed to create global ref for Mp3rguiCallback");
+            return 0;
+        };
 
-    // Handle platform output: contextual cursors, links, clipboard, IME.
-    #[allow(deprecated)]
-    let egui::PlatformOutput {
-        commands,
-        cursor_icon,
-        open_url,
-        copied_text,
-        ime,
-        ..
-    } = full_output.platform_output;
+        let bridge = Arc::new(AndroidBridge::new(vm, callback_ref, staged_root_path));
+        let egui_ctx = egui::Context::default();
+        egui_ctx.set_os(egui::os::OperatingSystem::Android);
 
-    for cmd in commands {
-        match cmd {
-            OutputCommand::CopyText(text) => host.bridge.set_clipboard_text(&text),
-            OutputCommand::OpenUrl(open) => host.bridge.open_url(&open.url),
-            OutputCommand::CopyImage(_) => {}
-        }
-    }
-    if let Some(open) = open_url {
-        host.bridge.open_url(&open.url);
-    }
-    if !copied_text.is_empty() {
-        host.bridge.set_clipboard_text(&copied_text);
-    }
-    if cursor_icon != state.last_cursor {
-        state.last_cursor = cursor_icon;
-        host.bridge
-            .set_cursor_icon(keys::pointer_icon_type(cursor_icon));
-    }
-    let ime_visible = ime.is_some();
-    if ime_visible != state.last_ime_visible {
-        state.last_ime_visible = ime_visible;
-        host.bridge.set_ime_visible(ime_visible);
-    }
+        let bridge_for_repaint = Arc::clone(&bridge);
+        egui_ctx.set_request_repaint_callback(move |_info| {
+            bridge_for_repaint.notify_dirty();
+        });
 
-    state
-        .texture_mirror
-        .apply_delta(&full_output.textures_delta);
-
-    let clipped_primitives = host
-        .egui_ctx
-        .tessellate(full_output.shapes, full_output.pixels_per_point);
-
-    let bg: Color32 = mp3rgui::ui::theme::palette_of(&host.egui_ctx).base;
-    let clear_rgba = [
-        bg.r() as f32 / 255.0,
-        bg.g() as f32 / 255.0,
-        bg.b() as f32 / 255.0,
-        1.0,
-    ];
-
-    if let Some(painter) = state.painter.as_mut() {
-        egui_glow::painter::clear(painter.gl(), screen_size_px, clear_rgba);
-        painter.paint_and_update_textures(
-            screen_size_px,
-            full_output.pixels_per_point,
-            &clipped_primitives,
-            &full_output.textures_delta,
+        mp3rgui::platform::install_bridge(
+            &egui_ctx,
+            Arc::clone(&bridge) as Arc<dyn mp3rgui::platform::PlatformBridge>,
         );
-    }
 
-    if state.last_save.elapsed() >= AUTO_SAVE_INTERVAL {
-        state.last_save = Instant::now();
-        let settings = state.app.settings_snapshot();
-        storage::save_settings(&host.files_dir, &settings);
-        storage::save_egui_memory(&host.files_dir, &host.egui_ctx);
-    }
-}
+        let settings = storage::load_settings(&files_dir_path);
+        let app = Mp3rgainApp::new_headless(&egui_ctx, settings);
 
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnPointerMove(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    x_px: jfloat,
-    y_px: jfloat,
-    meta_state: jint,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        input.modifiers = keys::modifiers_from_meta_state(meta_state);
-        let pos = input.px_to_points(x_px, y_px);
-        input.pointer_pos_points = Some(pos);
-        input.events.push(Event::PointerMoved(pos));
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnPointerLeave(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        input.pointer_pos_points = None;
-        input.events.push(Event::PointerGone);
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnPointerButton(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    x_px: jfloat,
-    y_px: jfloat,
-    button_code: jint,
-    pressed: jboolean,
-    meta_state: jint,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let button = match button_code {
-        0 => PointerButton::Primary,
-        1 => PointerButton::Secondary,
-        2 => PointerButton::Middle,
-        3 => PointerButton::Extra1,
-        4 => PointerButton::Extra2,
-        _ => return,
-    };
-    if let Ok(mut input) = host.input.lock() {
-        let modifiers = keys::modifiers_from_meta_state(meta_state);
-        input.modifiers = modifiers;
-        let pos = input.px_to_points(x_px, y_px);
-        input.pointer_pos_points = Some(pos);
-        input.events.push(Event::PointerMoved(pos));
-        input.events.push(Event::PointerButton {
-            pos,
-            button,
-            pressed: pressed == JNI_TRUE,
-            modifiers,
-        });
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnScroll(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    x_px: jfloat,
-    y_px: jfloat,
-    delta_x_px: jfloat,
-    delta_y_px: jfloat,
-    meta_state: jint,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        let modifiers = keys::modifiers_from_meta_state(meta_state);
-        input.modifiers = modifiers;
-        let pos = input.px_to_points(x_px, y_px);
-        input.pointer_pos_points = Some(pos);
-        let ppp = input.density.max(0.5);
-        input.events.push(Event::PointerMoved(pos));
-        input.events.push(Event::MouseWheel {
-            unit: MouseWheelUnit::Point,
-            delta: Vec2::new(delta_x_px / ppp, delta_y_px / ppp),
-            modifiers,
-        });
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnTouch(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    pointer_id: jint,
-    phase_code: jint,
-    x_px: jfloat,
-    y_px: jfloat,
-    pressure: jfloat,
-    meta_state: jint,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let phase = match phase_code {
-        0 => TouchPhase::Start,
-        1 => TouchPhase::Move,
-        2 => TouchPhase::End,
-        3 => TouchPhase::Cancel,
-        _ => return,
-    };
-    let touch_id = pointer_id as u64;
-    if let Ok(mut input) = host.input.lock() {
-        let modifiers = keys::modifiers_from_meta_state(meta_state);
-        input.modifiers = modifiers;
-        let pos = input.px_to_points(x_px, y_px);
-        input.events.push(Event::Touch {
-            device_id: TouchDeviceId(0),
-            id: TouchId(touch_id),
-            phase,
-            pos,
-            force: Some(pressure),
+        let host = Arc::new(AndroidEngineHost {
+            egui_ctx,
+            bridge,
+            files_dir: files_dir_path,
+            app: Mutex::new(app),
+            meta_cache: Arc::new(RwLock::new(HashMap::new())),
+            destroyed: AtomicBool::new(false),
         });
 
-        // Mirror egui-winit's touch -> primary pointer translation so single-tap
-        // and drag on Googlebook touchscreens interact with buttons and tables.
-        if input.active_touch_id.is_none() || input.active_touch_id == Some(touch_id) {
-            match phase {
-                TouchPhase::Start => {
-                    input.active_touch_id = Some(touch_id);
-                    input.pointer_pos_points = Some(pos);
-                    input.events.push(Event::PointerMoved(pos));
-                    input.events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: true,
-                        modifiers,
-                    });
-                }
-                TouchPhase::Move => {
-                    input.pointer_pos_points = Some(pos);
-                    input.events.push(Event::PointerMoved(pos));
-                }
-                TouchPhase::End => {
-                    input.active_touch_id = None;
-                    input.pointer_pos_points = None;
-                    input.events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        modifiers,
-                    });
-                    input.events.push(Event::PointerGone);
-                }
-                TouchPhase::Cancel => {
-                    input.active_touch_id = None;
-                    input.pointer_pos_points = None;
-                    input.events.push(Event::PointerGone);
-                }
-            }
-        }
-    }
+        Box::into_raw(Box::new(host)) as jlong
+    }));
+
+    result.unwrap_or_else(|_| {
+        log::error!("Panic caught in nativeCreateInternal");
+        0
+    })
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnKey(
-    _env: JNIEnv<'_>,
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativePollStateJsonInternal(
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    keycode: jint,
-    unicode_char: jint,
-    pressed: jboolean,
-    repeat: jboolean,
-    meta_state: jint,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let is_pressed = pressed == JNI_TRUE;
-    let is_repeat = repeat == JNI_TRUE;
-    let modifiers = keys::modifiers_from_meta_state(meta_state);
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(mut app) = host.app.lock() else {
+            return std::ptr::null_mut();
+        };
 
-    if let Ok(mut input) = host.input.lock() {
-        input.modifiers = modifiers;
+        app.poll_workers(&host.egui_ctx);
+        app.ensure_display_order();
 
-        if let Some(key) = keys::key_from_android_keycode(keycode) {
-            if is_pressed {
-                if (modifiers.command && key == egui::Key::X) || key == egui::Key::Cut {
-                    input.events.push(Event::Cut);
-                    return;
-                }
-                if (modifiers.command && key == egui::Key::C) || key == egui::Key::Copy {
-                    input.events.push(Event::Copy);
-                    return;
-                }
-            }
-            input.events.push(Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: is_pressed,
-                repeat: is_repeat,
-                modifiers,
+        let meta_guard = host.meta_cache.read().ok();
+        let empty_meta = HashMap::new();
+        let meta_ref = meta_guard.as_deref().unwrap_or(&empty_meta);
+
+        let order = app.display_order().to_vec();
+        let target = app.target_volume;
+        let mode = app.analysis_mode;
+        let lufs = mode.target_lufs().is_some();
+        let (volume_header, album_volume_header) = if lufs {
+            ("Volume (LUFS)".to_string(), "Album (LUFS)".to_string())
+        } else {
+            ("Volume (dB)".to_string(), "Album Vol".to_string())
+        };
+
+        let files: Vec<FileRowDto<'_>> = order
+            .iter()
+            .filter_map(|&idx| {
+                let file = app.files.get(idx)?;
+                let selected = app.selected_indices.contains(&idx);
+                Some(build_file_row(idx, file, selected, target, mode, meta_ref))
+            })
+            .collect();
+
+        let mut languages = Vec::with_capacity(mp3rgui::i18n::CATALOGUES.len() + 1);
+        languages.push(LanguageOptionDto {
+            code: "en",
+            native_name: "English".to_string(),
+        });
+        for &code in mp3rgui::i18n::CATALOGUES {
+            languages.push(LanguageOptionDto {
+                code,
+                native_name: mp3rgui::i18n::native_name(code),
             });
         }
 
-        if is_pressed && !modifiers.ctrl && !modifiers.command && !modifiers.alt && unicode_char > 0
-        {
-            if let Some(ch) = char::from_u32(unicode_char as u32) {
-                if keys::is_printable_char(ch) {
-                    input.events.push(Event::Text(ch.to_string()));
-                }
-            }
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnPaste(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    text: JString<'_>,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let content = jstring_to_string(&mut env, &text).replace("\r\n", "\n");
-    if content.is_empty() {
-        return;
-    }
-    if let Ok(mut input) = host.input.lock() {
-        input.events.push(Event::Paste(content));
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnCommitText(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    text: JString<'_>,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let content = jstring_to_string(&mut env, &text);
-    if content.is_empty() {
-        return;
-    }
-    if let Ok(mut input) = host.input.lock() {
-        input.events.push(Event::Text(content));
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnFocusChanged(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    focused: jboolean,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let is_focused = focused == JNI_TRUE;
-    if let Ok(mut input) = host.input.lock() {
-        input.focused = is_focused;
-        if !is_focused {
-            input.modifiers = Modifiers::default();
-        }
-        input.events.push(Event::WindowFocused(is_focused));
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnDragHover(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    hovering: jboolean,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        input.drag_hovering = hovering == JNI_TRUE;
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnThemeChanged(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    dark_mode: jboolean,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut input) = host.input.lock() {
-        input.system_theme = if dark_mode == JNI_TRUE {
-            Theme::Dark
-        } else {
-            Theme::Light
+        let snapshot = EngineSnapshotDto {
+            version: env!("CARGO_PKG_VERSION"),
+            total_files: app.files.len(),
+            selected_count: app.selected_indices.len(),
+            is_processing: app.is_processing(),
+            active_worker: app.active_worker_id(),
+            progress: app.total_progress,
+            status_message: &app.status_message,
+            sort_column: app.sort_column.map(sort_column_to_id),
+            sort_descending: app.sort_descending,
+            volume_header,
+            album_volume_header,
+            unit_label: mode.unit(),
+            reference_db: mode.reference_level(),
+            settings: SettingsDto {
+                target_volume: app.target_volume,
+                analysis_mode: analysis_mode_to_id(app.analysis_mode).to_string(),
+                album_grouping: album_grouping_to_id(app.album_grouping).to_string(),
+                prevent_clipping: app.apply_options.prevent_clipping,
+                preserve_timestamp: app.apply_options.preserve_timestamp,
+                wrap: app.apply_options.wrap,
+                dry_run: app.apply_options.dry_run,
+                use_stored_tags: app.use_stored_tags,
+                tag_layout: tag_layout_to_id(app.apply_options.tag_layout).to_string(),
+                show_filename_only: app.show_filename_only,
+                ui_language: app.ui_language.clone(),
+            },
+            languages,
+            files,
         };
-    }
+
+        let Ok(json) = serde_json::to_string(&snapshot) else {
+            return std::ptr::null_mut();
+        };
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnLocaleChanged(
-    mut env: JNIEnv<'_>,
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeGetAlbumGroupsJsonInternal(
+    env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
-    locale_tag: JString<'_>,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let locale = jstring_to_string(&mut env, &locale_tag);
-    mp3rgui::platform::set_system_locale_override(locale);
-    if let Ok(mut input) = host.input.lock() {
-        input.locale_changed = true;
-    }
+) -> jstring {
+    let result = catch_unwind(AssertUnwindSafe(|| -> jstring {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(app) = host.app.lock() else {
+            return std::ptr::null_mut();
+        };
+        let all_indices: Vec<usize> = (0..app.files.len()).collect();
+        let groups = app.compute_album_groups(&all_indices);
+        let target = app.target_volume;
+        let mode = app.analysis_mode;
+
+        let dtos: Vec<AlbumGroupDto> = groups
+            .into_iter()
+            .map(|g| {
+                let label = match &g.label {
+                    None => "Single Album (All Loaded Files)".to_string(),
+                    Some(AlbumLabel::Directory(dir)) => host
+                        .bridge
+                        .display_dir(dir)
+                        .unwrap_or_else(|| dir.to_string_lossy().into_owned()),
+                    Some(other) => other.to_string(),
+                };
+                let mut analyzed_count = 0usize;
+                let mut clipping_count = 0usize;
+                let mut album_gain_db = None;
+                let mut album_volume = None;
+                let mut file_indices = Vec::with_capacity(g.rows.len());
+                let mut sample_tracks = Vec::new();
+                for (idx, _) in &g.rows {
+                    file_indices.push(*idx);
+                    if let Some(f) = app.files.get(*idx) {
+                        if sample_tracks.len() < 4 {
+                            sample_tracks.push(f.filename.clone());
+                        }
+                        let d = f.display(target, mode);
+                        if d.volume.is_some() || d.track_gain.is_some() {
+                            analyzed_count += 1;
+                        }
+                        if d.clipping || d.track_clip || d.album_clip {
+                            clipping_count += 1;
+                        }
+                        if album_gain_db.is_none() {
+                            album_gain_db = d.album_gain;
+                            album_volume = d.album_volume;
+                        }
+                    }
+                }
+                AlbumGroupDto {
+                    label,
+                    merged_releases: g.merged_releases,
+                    track_count: g.rows.len(),
+                    analyzed_count,
+                    clipping_count,
+                    album_gain_db,
+                    album_volume,
+                    file_indices,
+                    sample_tracks,
+                }
+            })
+            .collect();
+
+        let Ok(json) = serde_json::to_string(&dtos) else {
+            return std::ptr::null_mut();
+        };
+        env.new_string(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    }));
+
+    result.unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSetStatusMessage(
-    mut env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-    message: JString<'_>,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let msg = jstring_to_string(&mut env, &message);
-    if let Ok(mut input) = host.input.lock() {
-        input.pending_status_message = Some(msg);
-    }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeAddStagedFiles(
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeAddStagedFilesInternal(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
     staged_paths: JObjectArray<'_>,
     display_paths: JObjectArray<'_>,
 ) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    let Ok(len) = env.get_array_length(&staged_paths) else {
-        return;
-    };
-    let mut batch = Vec::with_capacity(len.max(0) as usize);
-    for i in 0..len {
-        let Ok(staged_obj) = env.get_object_array_element(&staged_paths, i) else {
-            continue;
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
         };
-        let Ok(display_obj) = env.get_object_array_element(&display_paths, i) else {
-            continue;
-        };
-        if staged_obj.is_null() {
-            continue;
+        if staged_paths.is_null() || display_paths.is_null() {
+            throw_illegal_arg(&mut env, "File arrays must not be null");
+            return;
         }
-        let staged_jstr = JString::from(staged_obj);
-        let staged = jstring_to_string(&mut env, &staged_jstr);
-        let display = if display_obj.is_null() {
-            staged.clone()
-        } else {
+        let Ok(staged_len) = env.get_array_length(&staged_paths) else {
+            return;
+        };
+        let Ok(display_len) = env.get_array_length(&display_paths) else {
+            return;
+        };
+        if staged_len < 0
+            || staged_len > MAX_IMPORT_BATCH
+            || staged_len != display_len
+        {
+            throw_illegal_arg(&mut env, "Mismatched or invalid staged/display array lengths");
+            return;
+        }
+
+        let mut paths_to_add = Vec::with_capacity(staged_len as usize);
+        for i in 0..staged_len {
+            let Ok(staged_obj) = env.get_object_array_element(&staged_paths, i) else {
+                if env.exception_check().unwrap_or(false) {
+                    return;
+                }
+                continue;
+            };
+            let Ok(display_obj) = env.get_object_array_element(&display_paths, i) else {
+                let _ = env.delete_local_ref(staged_obj);
+                if env.exception_check().unwrap_or(false) {
+                    return;
+                }
+                continue;
+            };
+            let staged_jstr = JString::from(staged_obj);
             let display_jstr = JString::from(display_obj);
-            jstring_to_string(&mut env, &display_jstr)
-        };
-        batch.push((PathBuf::from(staged), display));
-    }
-    if batch.is_empty() {
-        return;
-    }
-    if let Ok(mut input) = host.input.lock() {
-        input.pending_staged_files.extend(batch);
-    }
-}
+            let staged = jstring_to_string(&mut env, &staged_jstr).unwrap_or_default();
+            let display = jstring_to_string(&mut env, &display_jstr).unwrap_or_default();
+            let _ = env.delete_local_ref(staged_jstr);
+            let _ = env.delete_local_ref(display_jstr);
 
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSaveState(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    host.save_now();
-}
-
-#[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeDestroyGl(
-    _env: JNIEnv<'_>,
-    _class: JClass<'_>,
-    handle: jlong,
-) {
-    let Some(host) = (unsafe { host_from_handle(handle) }) else {
-        return;
-    };
-    if let Ok(mut state) = host.render.lock() {
-        if let Some(mut painter) = state.painter.take() {
-            painter.destroy();
+            if !staged.is_empty() {
+                let path = PathBuf::from(&staged);
+                let shown = if display.is_empty() { staged } else { display };
+                host.bridge.register_staged(&path, shown);
+                paths_to_add.push(path);
+            }
         }
-    }
+
+        if paths_to_add.is_empty() {
+            return;
+        }
+        let probe_paths = paths_to_add.clone();
+        if let Ok(mut app) = host.app.lock() {
+            app.add_files(paths_to_add);
+            app.poll_workers(&host.egui_ctx);
+        }
+        host.spawn_metadata_probe(probe_paths);
+        host.bridge.notify_dirty();
+    }));
 }
 
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeDestroy(
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeClickRowInternal(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    file_index: jint,
+    click_mode_code: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        if file_index < 0 {
+            return;
+        }
+        let mode = match click_mode_code {
+            1 => ClickMode::Toggle,
+            2 => ClickMode::Range,
+            3 => ClickMode::RangeAdd,
+            _ => ClickMode::Replace,
+        };
+        if let Ok(mut app) = host.app.lock() {
+            app.click_row(file_index as usize, mode);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSetSelectionInternal(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    indices: JIntArray<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        if indices.is_null() {
+            throw_illegal_arg(&mut env, "indices array must not be null");
+            return;
+        }
+        let Ok(len) = env.get_array_length(&indices) else {
+            return;
+        };
+        if len < 0 || len > MAX_IMPORT_BATCH {
+            throw_illegal_arg(&mut env, "Selection array length out of bounds");
+            return;
+        }
+        let mut buf = vec![0i32; len as usize];
+        if len > 0 && env.get_int_array_region(&indices, 0, &mut buf).is_err() {
+            return;
+        }
+        if let Ok(mut app) = host.app.lock() {
+            let max_len = app.files.len();
+            app.selected_indices.clear();
+            let mut first = None;
+            for raw in buf {
+                if raw >= 0 && (raw as usize) < max_len {
+                    let idx = raw as usize;
+                    if first.is_none() {
+                        first = Some(idx);
+                    }
+                    app.selected_indices.insert(idx);
+                }
+            }
+            app.selection_anchor = first;
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeToggleSortInternal(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    sort_column_code: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        let Some(col) = sort_column_from_code(sort_column_code) else {
+            return;
+        };
+        if let Ok(mut app) = host.app.lock() {
+            app.toggle_sort(col);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeRunActionInternal(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    action_code: jint,
+    param1: jint,
+    param2: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        let Ok(mut app) = host.app.lock() else {
+            return;
+        };
+        let ctx = &host.egui_ctx;
+        match action_code {
+            1 => app.start_analyze_tracks(ctx),
+            2 => app.start_analyze_album(ctx),
+            3 => app.start_apply_track_gain(ctx),
+            4 => app.start_apply_album_gain(ctx),
+            5 => app.start_apply_manual_gain(ctx, param1.clamp(-64, 64)),
+            6 => {
+                let channel = if param1 == 1 {
+                    Channel::Right
+                } else {
+                    Channel::Left
+                };
+                app.start_apply_channel_gain(ctx, channel, param2.clamp(-64, 64));
+            }
+            7 => app.start_undo(ctx),
+            8 => app.start_delete_tags(ctx),
+            9 => app.start_find_max_amplitude(ctx),
+            10 => app.start_check_stored_tags(ctx),
+            11 => app.cancel_current_work(),
+            12 => app.remove_selected(),
+            13 => {
+                app.clear_files();
+                if let Ok(mut map) = host.meta_cache.write() {
+                    map.clear();
+                }
+            }
+            14 => app.select_all(),
+            15 => app.clear_selection(),
+            _ => {}
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeRevealFileInternal(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    file_index: jint,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        if file_index < 0 {
+            return;
+        }
+        let Ok(mut app) = host.app.lock() else {
+            return;
+        };
+        let Some(path) = app.files.get(file_index as usize).map(|f| f.path.clone()) else {
+            return;
+        };
+        app.reveal_in_file_manager(&path);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeUpdateSettingsInternal(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    settings_json: JString<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        let Some(raw) = jstring_to_string(&mut env, &settings_json) else {
+            throw_illegal_arg(&mut env, "settingsJson must not be null");
+            return;
+        };
+        let Ok(dto) = serde_json::from_str::<SettingsDto>(&raw) else {
+            throw_illegal_arg(&mut env, "Malformed settingsJson payload");
+            return;
+        };
+        let Ok(mut app) = host.app.lock() else {
+            return;
+        };
+
+        let new_mode = analysis_mode_from_id(&dto.analysis_mode);
+        if app.analysis_mode != new_mode {
+            app.analysis_mode = new_mode;
+            app.invalidate_analysis_results();
+        }
+        let clamped_target = dto.target_volume.clamp(75.0, 100.0);
+        if (app.target_volume - clamped_target).abs() > 1e-6 {
+            app.target_volume = clamped_target;
+            app.mark_display_dirty();
+        }
+        app.album_grouping = album_grouping_from_id(&dto.album_grouping);
+        app.apply_options.prevent_clipping = dto.prevent_clipping;
+        app.apply_options.preserve_timestamp = dto.preserve_timestamp;
+        app.apply_options.wrap = dto.wrap;
+        app.apply_options.dry_run = dto.dry_run;
+        app.apply_options.tag_layout = tag_layout_from_id(&dto.tag_layout);
+        app.use_stored_tags = dto.use_stored_tags;
+        app.show_filename_only = dto.show_filename_only;
+
+        if app.ui_language != dto.ui_language {
+            app.ui_language = dto.ui_language;
+            mp3rgui::i18n::apply(app.ui_language.as_deref());
+            app.mark_display_dirty();
+        }
+
+        host.save_now(&app);
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeOnLocaleChangedInternal(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    locale_tag: JString<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let locale = jstring_to_string(&mut env, &locale_tag).unwrap_or_default();
+        mp3rgui::platform::set_system_locale_override(locale);
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        if let Ok(mut app) = host.app.lock() {
+            if app.ui_language.is_none() {
+                mp3rgui::i18n::apply(None);
+                app.mark_display_dirty();
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSetStatusMessageInternal(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+    message: JString<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        let Some(msg) = jstring_to_string(&mut env, &message) else {
+            return;
+        };
+        if let Ok(mut app) = host.app.lock() {
+            app.status_message = msg;
+        }
+        host.bridge.notify_dirty();
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSaveStateInternal(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
     handle: jlong,
 ) {
-    if handle == 0 {
-        return;
-    }
-    let boxed: Box<Arc<AndroidAppHost>> =
-        unsafe { Box::from_raw(handle as *mut Arc<AndroidAppHost>) };
-    boxed.save_now();
-    if let Ok(mut state) = boxed.render.lock() {
-        state.app.cancel_current_work();
-    }
-    boxed.destroyed.store(true, Ordering::Release);
-    drop(boxed);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(host) = (unsafe { host_from_handle(handle) }) else {
+            return;
+        };
+        if let Ok(app) = host.app.lock() {
+            host.save_now(&app);
+        }
+    }));
 }
 
-/// Best-effort helper called by Kotlin's `DocumentBridge` to restore a file's
-/// last-modified timestamp on a writable `ParcelFileDescriptor` (`futimens`).
 #[no_mangle]
-pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSetFdMtime(
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeDestroyInternal(
     _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    handle: jlong,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return;
+        }
+        let boxed: Box<Arc<AndroidEngineHost>> =
+            unsafe { Box::from_raw(handle as *mut Arc<AndroidEngineHost>) };
+        boxed.destroyed.store(true, Ordering::Release);
+        if let Ok(mut app) = boxed.app.lock() {
+            app.cancel_current_work();
+            boxed.save_now(&app);
+        }
+        boxed.bridge.clear_callback();
+        drop(boxed);
+    }));
+}
+
+/// Set file modification time on a `ContentResolver` file descriptor via
+/// POSIX `futimens` so "Preserve mtime" works across SAF write-back where
+/// the underlying filesystem permits it. Never closes `fd` (owned by Kotlin's
+/// `ParcelFileDescriptor`).
+#[no_mangle]
+pub extern "system" fn Java_ninja_tyna_mp3rgain_NativeEngine_nativeSetFdMtimeInternal(
+    mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     fd: jint,
     epoch_millis: jlong,
 ) -> jboolean {
-    if fd < 0 || epoch_millis <= 0 {
-        return 0;
-    }
-    let secs = epoch_millis / 1000;
-    let nanos = (epoch_millis % 1000) * 1_000_000;
-    let ts = libc::timespec {
-        tv_sec: secs as libc::time_t,
-        tv_nsec: nanos as libc::c_long,
-    };
-    let times = [ts, ts];
-    let rc = unsafe { libc::futimens(fd, times.as_ptr()) };
-    if rc == 0 {
-        JNI_TRUE
-    } else {
-        0
-    }
+    let result = catch_unwind(AssertUnwindSafe(|| -> jboolean {
+        if fd < 0 {
+            throw_illegal_arg(&mut env, "Invalid file descriptor");
+            return JNI_FALSE;
+        }
+        if epoch_millis <= 0 {
+            return JNI_FALSE;
+        }
+        let secs = (epoch_millis / 1000) as libc::time_t;
+        let nsecs = ((epoch_millis % 1000) * 1_000_000) as libc::c_long;
+        let times = [
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_OMIT,
+            },
+            libc::timespec {
+                tv_sec: secs,
+                tv_nsec: nsecs,
+            },
+        ];
+        let rc = unsafe { libc::futimens(fd as libc::c_int, times.as_ptr()) };
+        if rc == 0 {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }));
+
+    result.unwrap_or(JNI_FALSE)
 }

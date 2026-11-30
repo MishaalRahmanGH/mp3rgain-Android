@@ -782,6 +782,46 @@ impl Mp3rgainApp {
         }
     }
 
+    /// Construct the application for a native host (such as Jetpack Compose on
+    /// Android) that renders its own UI and does not need `egui` font rasterization.
+    pub fn new_headless(ctx: &egui::Context, settings: PersistedSettings) -> Self {
+        crate::i18n::apply(settings.ui_language.as_deref());
+        let bridge = crate::platform::bridge_of(ctx);
+        Self {
+            files: Vec::new(),
+            target_volume: settings.target_volume,
+            selected_indices: HashSet::new(),
+            total_progress: 0.0,
+            status_message: String::new(),
+            apply_options: settings.apply_options,
+            confirm_delete_tags: false,
+            show_about: false,
+            manual_gain_modal: ManualGainModal::default(),
+            channel_gain_modal: ChannelGainModal::default(),
+            selection_anchor: None,
+            worker: None,
+            started_files: 0,
+            total_files_in_job: 0,
+            sort_column: None,
+            sort_descending: false,
+            display_order_cache: Vec::new(),
+            display_order_dirty: true,
+            pending_import_scan: Vec::new(),
+            pending_drops: Vec::new(),
+            show_filename_only: settings.show_filename_only,
+            album_grouping: if settings.single_album {
+                AlbumGrouping::Single
+            } else {
+                settings.album_grouping
+            },
+            analysis_mode: settings.analysis_mode,
+            use_stored_tags: settings.use_stored_tags,
+            ui_language: settings.ui_language,
+            pending_apply: None,
+            bridge,
+        }
+    }
+
     /// Snapshot persistable settings for storage on pause / shutdown.
     pub fn settings_snapshot(&self) -> PersistedSettings {
         PersistedSettings {
@@ -796,12 +836,41 @@ impl Mp3rgainApp {
         }
     }
 
-    /// Advance workers and render one frame of the UI.
-    pub fn update_ui(&mut self, ctx: &egui::Context) {
+    /// Drain worker events and kick off any pending import scan without running
+    /// an `egui` UI frame. Used by native frontends such as Jetpack Compose.
+    pub fn poll_workers(&mut self, ctx: &egui::Context) {
         self.pump_worker_events(ctx);
         // Kick off an automatic stored-tag read for freshly imported files
         // once any prior worker has finished (issue #203).
         self.start_import_scan(ctx);
+    }
+
+    /// Machine-readable identifier for the active background worker, if any.
+    pub fn active_worker_id(&self) -> Option<&'static str> {
+        Some(match self.worker_kind()? {
+            WorkerKind::TrackAnalysis => "track_analysis",
+            WorkerKind::AlbumAnalysis => "album_analysis",
+            WorkerKind::Apply(GainPhrase::Track) => "apply_track",
+            WorkerKind::Apply(GainPhrase::Album) => "apply_album",
+            WorkerKind::Apply(GainPhrase::Manual) => "apply_manual",
+            WorkerKind::Apply(GainPhrase::Channel) => "apply_channel",
+            WorkerKind::Undo => "undo",
+            WorkerKind::CheckTags => "check_tags",
+            WorkerKind::MaxAmplitude => "max_amplitude",
+            WorkerKind::DeleteTags => "delete_tags",
+            WorkerKind::ImportScan => "import_scan",
+        })
+    }
+
+    /// Compute album groups for the given file indices under the current
+    /// [`AlbumGrouping`] setting.
+    pub fn compute_album_groups(&self, targets: &[usize]) -> Vec<AlbumGroup> {
+        self.album_groups(targets)
+    }
+
+    /// Advance workers and render one frame of the UI.
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
+        self.poll_workers(ctx);
         crate::ui::render(self, ctx);
     }
 

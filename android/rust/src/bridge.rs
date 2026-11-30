@@ -1,20 +1,20 @@
-//! Per-Activity JNI bridge implementing [`mp3rgui::platform::PlatformBridge`].
+//! Per-ViewModel JNI bridge implementing [`mp3rgui::platform::PlatformBridge`].
 //!
 //! Kotlin owns SAF intents (`ACTION_OPEN_DOCUMENT`, `ACTION_OPEN_DOCUMENT_TREE`),
-//! drag-and-drop permission tokens, clipboard, cursor icons, and `ContentResolver`
-//! write-back. Rust caches the staged-path -> display-path map in memory so
-//! rendering never crosses JNI per frame.
+//! drag-and-drop permission tokens, `FileProvider` sharing, and `ContentResolver`
+//! write-back. Rust caches the staged-path -> display-path map in memory and
+//! notifies Kotlin via `onEngineDirty` whenever worker threads emit progress.
 
 use jni::objects::{GlobalRef, JObject, JString, JValue};
 use jni::JavaVM;
 use mp3rgui::platform::PlatformBridge;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 pub struct AndroidBridge {
     vm: JavaVM,
-    callback: GlobalRef,
+    callback: Mutex<Option<GlobalRef>>,
     staged_root: PathBuf,
     display_paths: RwLock<HashMap<PathBuf, String>>,
     display_dirs: RwLock<HashMap<PathBuf, String>>,
@@ -24,11 +24,26 @@ impl AndroidBridge {
     pub fn new(vm: JavaVM, callback: GlobalRef, staged_root: PathBuf) -> Self {
         Self {
             vm,
-            callback,
+            callback: Mutex::new(Some(callback)),
             staged_root,
             display_paths: RwLock::new(HashMap::new()),
             display_dirs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Release the GlobalRef to the Kotlin callback so it can be garbage-collected
+    /// immediately on teardown without leaking across threads.
+    pub fn clear_callback(&self) {
+        if let Ok(mut guard) = self.callback.lock() {
+            let _ = guard.take();
+        }
+    }
+
+    fn clone_callback(&self) -> Option<GlobalRef> {
+        self.callback
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().cloned())
     }
 
     pub fn register_staged(&self, staged_path: &Path, display_path: String) {
@@ -51,167 +66,111 @@ impl AndroidBridge {
         }
     }
 
-    pub fn request_repaint(&self, delay_ms: i64) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onRequestRepaint",
-                "(J)V",
-                &[JValue::Long(delay_ms)],
-            );
-            clear_if_exception(&mut env, "onRequestRepaint");
-        }
-    }
-
-    pub fn set_cursor_icon(&self, pointer_icon_type: i32) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onSetCursorIcon",
-                "(I)V",
-                &[JValue::Int(pointer_icon_type)],
-            );
-            clear_if_exception(&mut env, "onSetCursorIcon");
-        }
-    }
-
-    pub fn open_url(&self, url: &str) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            if let Ok(jurl) = env.new_string(url) {
-                let _ = env.call_method(
-                    self.callback.as_obj(),
-                    "onOpenUrl",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jurl)],
-                );
-                clear_if_exception(&mut env, "onOpenUrl");
-            }
-        }
-    }
-
-    pub fn set_clipboard_text(&self, text: &str) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            if let Ok(jtext) = env.new_string(text) {
-                let _ = env.call_method(
-                    self.callback.as_obj(),
-                    "onSetClipboardText",
-                    "(Ljava/lang/String;)V",
-                    &[JValue::Object(&jtext)],
-                );
-                clear_if_exception(&mut env, "onSetClipboardText");
-            }
-        }
-    }
-
-    pub fn close_window(&self) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(self.callback.as_obj(), "onCloseWindow", "()V", &[]);
-            clear_if_exception(&mut env, "onCloseWindow");
-        }
-    }
-
-    pub fn set_ime_visible(&self, visible: bool) {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onSetImeVisible",
-                "(Z)V",
-                &[JValue::Bool(u8::from(visible))],
-            );
-            clear_if_exception(&mut env, "onSetImeVisible");
-        }
+    pub fn notify_dirty(&self) {
+        let Some(cb) = self.clone_callback() else {
+            return;
+        };
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.with_local_frame(8, |env| {
+            let _ = env.call_method(cb.as_obj(), "onEngineDirty", "()V", &[]);
+            clear_if_exception(env, "onEngineDirty");
+            Ok::<_, jni::errors::Error>(())
+        });
     }
 }
 
 impl PlatformBridge for AndroidBridge {
-    fn pick_files(&self) -> Option<Vec<PathBuf>> {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(self.callback.as_obj(), "onPickFiles", "()V", &[]);
-            clear_if_exception(&mut env, "onPickFiles");
-        }
-        None
-    }
-
-    fn pick_folder(&self, recursive: bool) -> Option<PathBuf> {
-        if let Ok(mut env) = self.vm.attach_current_thread() {
-            let _ = env.call_method(
-                self.callback.as_obj(),
-                "onPickFolder",
-                "(Z)V",
-                &[JValue::Bool(u8::from(recursive))],
-            );
-            clear_if_exception(&mut env, "onPickFolder");
-        }
-        None
-    }
-
     fn open_in_file_manager(&self, path: &Path) -> Result<(), String> {
+        let cb = self
+            .clone_callback()
+            .ok_or_else(|| "Engine is shutting down".to_string())?;
         let mut env = self
             .vm
             .attach_current_thread()
             .map_err(|e| format!("JNI attach failed: {e}"))?;
-        let jpath = env
-            .new_string(path.to_string_lossy().as_ref())
-            .map_err(|e| format!("JNI string failed: {e}"))?;
-        let res = env.call_method(
-            self.callback.as_obj(),
-            "onRevealInFileManager",
-            "(Ljava/lang/String;)Ljava/lang/String;",
-            &[JValue::Object(&jpath)],
-        );
-        if clear_if_exception(&mut env, "onRevealInFileManager") {
-            return Err("Failed to open Files app".to_string());
-        }
-        let obj = res
-            .map_err(|e| format!("JNI call failed: {e}"))?
-            .l()
-            .map_err(|e| format!("JNI return failed: {e}"))?;
-        if obj.is_null() {
-            Ok(())
-        } else {
-            let jstr = JString::from(obj);
-            let msg: String = env
-                .get_string(&jstr)
-                .map(|s| s.into())
-                .unwrap_or_else(|_| "Could not open location".to_string());
-            Err(msg)
-        }
+        env.with_local_frame(16, |env| -> Result<Result<(), String>, jni::errors::Error> {
+            let Ok(jpath) = env.new_string(path.to_string_lossy().as_ref()) else {
+                clear_if_exception(env, "open_in_file_manager.new_string");
+                return Ok(Err("JNI string allocation failed".to_string()));
+            };
+            let res = env.call_method(
+                cb.as_obj(),
+                "onRevealInFileManager",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jpath)],
+            );
+            if clear_if_exception(env, "onRevealInFileManager") {
+                return Ok(Err("Failed to open Files app".to_string()));
+            }
+            let Ok(val) = res else {
+                return Ok(Err("JNI call failed".to_string()));
+            };
+            let Ok(obj) = val.l() else {
+                return Ok(Err("JNI return conversion failed".to_string()));
+            };
+            if obj.is_null() {
+                Ok(Ok(()))
+            } else {
+                let jstr = JString::from(obj);
+                let msg: String = env
+                    .get_string(&jstr)
+                    .map(|s| s.into())
+                    .unwrap_or_else(|_| "Could not open location".to_string());
+                clear_if_exception(env, "onRevealInFileManager.get_string");
+                Ok(Err(msg))
+            }
+        })
+        .map_err(|e| format!("JNI local frame failed: {e}"))?
     }
 
     fn sync_modified_file(&self, path: &Path, preserve_timestamp: bool) -> Result<(), String> {
+        let cb = self
+            .clone_callback()
+            .ok_or_else(|| "Engine is shutting down".to_string())?;
         let mut env = self
             .vm
             .attach_current_thread()
             .map_err(|e| format!("JNI attach failed: {e}"))?;
-        let jpath = env
-            .new_string(path.to_string_lossy().as_ref())
-            .map_err(|e| format!("JNI string failed: {e}"))?;
-        let res = env.call_method(
-            self.callback.as_obj(),
-            "onSyncModifiedFile",
-            "(Ljava/lang/String;Z)Ljava/lang/String;",
-            &[
-                JValue::Object(&jpath),
-                JValue::Bool(u8::from(preserve_timestamp)),
-            ],
-        );
-        if clear_if_exception(&mut env, "onSyncModifiedFile") {
-            return Err("Failed to write changes back to the original document".to_string());
-        }
-        let obj = res
-            .map_err(|e| format!("JNI call failed: {e}"))?
-            .l()
-            .map_err(|e| format!("JNI return failed: {e}"))?;
-        if obj.is_null() {
-            Ok(())
-        } else {
-            let jstr = JString::from(obj);
-            let msg: String = env
-                .get_string(&jstr)
-                .map(|s| s.into())
-                .unwrap_or_else(|_| "Failed to write changes back to file".to_string());
-            Err(msg)
-        }
+        env.with_local_frame(16, |env| -> Result<Result<(), String>, jni::errors::Error> {
+            let Ok(jpath) = env.new_string(path.to_string_lossy().as_ref()) else {
+                clear_if_exception(env, "sync_modified_file.new_string");
+                return Ok(Err("JNI string allocation failed".to_string()));
+            };
+            let res = env.call_method(
+                cb.as_obj(),
+                "onSyncModifiedFile",
+                "(Ljava/lang/String;Z)Ljava/lang/String;",
+                &[
+                    JValue::Object(&jpath),
+                    JValue::Bool(u8::from(preserve_timestamp)),
+                ],
+            );
+            if clear_if_exception(env, "onSyncModifiedFile") {
+                return Ok(Err(
+                    "Failed to write changes back to the original document".to_string(),
+                ));
+            }
+            let Ok(val) = res else {
+                return Ok(Err("JNI call failed".to_string()));
+            };
+            let Ok(obj) = val.l() else {
+                return Ok(Err("JNI return conversion failed".to_string()));
+            };
+            if obj.is_null() {
+                Ok(Ok(()))
+            } else {
+                let jstr = JString::from(obj);
+                let msg: String = env
+                    .get_string(&jstr)
+                    .map(|s| s.into())
+                    .unwrap_or_else(|_| "Failed to write changes back to file".to_string());
+                clear_if_exception(env, "onSyncModifiedFile.get_string");
+                Ok(Err(msg))
+            }
+        })
+        .map_err(|e| format!("JNI local frame failed: {e}"))?
     }
 
     fn display_path(&self, path: &Path) -> Option<String> {
@@ -258,33 +217,46 @@ impl PlatformBridge for AndroidBridge {
                 }
             }
         }
-        if let Ok(mut env) = self.vm.attach_current_thread() {
+        let Some(cb) = self.clone_callback() else {
+            return;
+        };
+        let Ok(mut env) = self.vm.attach_current_thread() else {
+            return;
+        };
+        let _ = env.with_local_frame(32, |env| {
             let Ok(string_class) = env.find_class("java/lang/String") else {
-                return;
+                clear_if_exception(env, "onFilesRemoved.find_class");
+                return Ok::<_, jni::errors::Error>(());
             };
             let Ok(array) = env.new_object_array(paths.len() as i32, string_class, JObject::null())
             else {
-                return;
+                clear_if_exception(env, "onFilesRemoved.new_object_array");
+                return Ok(());
             };
             for (i, p) in paths.iter().enumerate() {
                 if let Ok(js) = env.new_string(p.to_string_lossy().as_ref()) {
-                    let _ = env.set_object_array_element(&array, i as i32, js);
+                    let _ = env.set_object_array_element(&array, i as i32, &js);
+                    let _ = env.delete_local_ref(js);
+                }
+                if clear_if_exception(env, "onFilesRemoved.set_element") {
+                    return Ok(());
                 }
             }
             let _ = env.call_method(
-                self.callback.as_obj(),
+                cb.as_obj(),
                 "onFilesRemoved",
                 "([Ljava/lang/String;)V",
                 &[JValue::Object(&array)],
             );
-            clear_if_exception(&mut env, "onFilesRemoved");
-        }
+            clear_if_exception(env, "onFilesRemoved");
+            Ok(())
+        });
     }
 }
 
 fn clear_if_exception(env: &mut jni::JNIEnv<'_>, method: &str) -> bool {
     if env.exception_check().unwrap_or(false) {
-        log::error!("Java exception thrown in Mp3rguiBridge.{method}");
+        log::error!("Java exception thrown in Mp3rguiCallback.{method}");
         let _ = env.exception_describe();
         let _ = env.exception_clear();
         true

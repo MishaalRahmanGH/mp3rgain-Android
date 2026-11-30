@@ -1,5 +1,5 @@
-//! Persistence of `mp3rgui` settings and `egui::Memory` in Android's internal
-//! `filesDir`, plus panic logging to logcat and `panic.log`.
+//! Persistence of `mp3rgui` settings in Android's internal `filesDir`, plus
+//! panic logging to logcat and `panic.log`.
 
 use mp3rgui::app::PersistedSettings;
 use std::io::Write as _;
@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 const SETTINGS_FILE: &str = "mp3rgui_settings.ron";
-const MEMORY_FILE: &str = "egui_memory.ron";
 const PANIC_LOG_FILE: &str = "panic.log";
 const MAX_PANIC_LOG_BYTES: u64 = 64 * 1024;
 
@@ -66,22 +65,6 @@ pub fn load_settings(files_dir: &Path) -> PersistedSettings {
 pub fn save_settings(files_dir: &Path, settings: &PersistedSettings) {
     if let Ok(text) = ron::to_string(settings) {
         atomic_write(&files_dir.join(SETTINGS_FILE), text.as_bytes());
-    }
-}
-
-pub fn load_egui_memory(files_dir: &Path, ctx: &egui::Context) {
-    let path = files_dir.join(MEMORY_FILE);
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(mem) = ron::from_str::<egui::Memory>(&text) {
-            ctx.memory_mut(|m| *m = mem);
-        }
-    }
-}
-
-pub fn save_egui_memory(files_dir: &Path, ctx: &egui::Context) {
-    let serialized = ctx.memory(|m| ron::to_string(m).ok());
-    if let Some(text) = serialized {
-        atomic_write(&files_dir.join(MEMORY_FILE), text.as_bytes());
     }
 }
 

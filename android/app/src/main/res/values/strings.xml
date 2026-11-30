@@ -1,9 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">mp3rgain</string>
+    <string name="app_name">MP3RGain</string>
+
+    <!-- Navigation destinations -->
+    <string name="nav_workspace">Workspace</string>
+    <string name="nav_albums">Albums</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Keyboard Shortcut Helper groups & labels (matched 1:1 with Compose handlers) -->
     <string name="shortcuts_group_file">File &amp; Selection</string>
-    <string name="shortcut_add_files">Add Files</string>
-    <string name="shortcut_select_all">Select All</string>
-    <string name="shortcut_remove_selected">Remove Selected</string>
-    <string name="shortcut_clear_selection">Clear Selection</string>
+    <string name="shortcuts_group_gain">Analysis &amp; Gain</string>
+    <string name="shortcuts_group_navigation">Navigation</string>
+
+    <string name="shortcut_add_files">Add files</string>
+    <string name="shortcut_add_folder">Add folder with subfolders</string>
+    <string name="shortcut_search">Focus search filter</string>
+    <string name="shortcut_select_all">Select all files</string>
+    <string name="shortcut_remove_selected">Remove selected files</string>
+    <string name="shortcut_clear_selection">Clear selection or close dialog</string>
+    <string name="shortcut_track_analysis">Run track analysis</string>
+    <string name="shortcut_album_analysis">Run album analysis</string>
+    <string name="shortcut_apply_track">Apply track gain</string>
+    <string name="shortcut_apply_album">Apply album gain</string>
+    <string name="shortcut_undo_gain">Undo gain changes</string>
+    <string name="shortcut_nav_workspace">Switch to Workspace</string>
+    <string name="shortcut_nav_albums">Switch to Albums</string>
+    <string name="shortcut_nav_settings">Switch to Settings</string>
+
+    <!-- Tooltips & accessibility content descriptions -->
+    <string name="cd_search_files">Filter audio files (Ctrl+F)</string>
+    <string name="cd_clear_search">Clear search query</string>
+    <string name="cd_keyboard_shortcuts">Keyboard shortcuts</string>
+    <string name="cd_toggle_inspector">Toggle track inspector</string>
+    <string name="cd_toggle_view_mode">Switch between table and card grid</string>
+    <string name="cd_about_app">About MP3RGain</string>
+    <string name="cd_add_files_more">More import options</string>
+    <string name="cd_analyze_more">More analysis actions</string>
+    <string name="cd_apply_more">More gain actions</string>
+    <string name="cd_decrease_target">Decrease target loudness by 0.5 dB</string>
+    <string name="cd_increase_target">Increase target loudness by 0.5 dB</string>
+    <string name="cd_cancel_worker">Cancel active operation</string>
+    <string name="cd_close_inspector">Close track inspector</string>
+    <string name="cd_play_preview">Play audio preview (Space)</string>
+    <string name="cd_pause_preview">Pause audio preview (Space)</string>
+    <string name="cd_reveal_in_files">Open file location in Files</string>
 </resources>
