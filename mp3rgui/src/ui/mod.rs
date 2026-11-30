@@ -245,7 +245,7 @@ fn handle_selection_shortcuts(app: &mut Mp3rgainApp, ctx: &egui::Context) {
         app.remove_selected();
     }
     if !app.is_processing() && ctx.input_mut(|i| i.consume_shortcut(&ADD_FILES_SHORTCUT)) {
-        pick_files(app);
+        pick_files(app, ctx);
     }
 }
 
@@ -254,19 +254,16 @@ pub const ADD_FILES_SHORTCUT: egui::KeyboardShortcut =
 
 /// Add Files: pick audio files and load them, shared by the toolbar and the
 /// File menu.
-fn pick_files(app: &mut Mp3rgainApp) {
-    if let Some(paths) = rfd::FileDialog::new()
-        .add_filter(tr!("Audio files"), mp3rgain::SUPPORTED_EXTENSIONS)
-        .pick_files()
-    {
+fn pick_files(app: &mut Mp3rgainApp, ctx: &egui::Context) {
+    if let Some(paths) = crate::platform::pick_files(ctx) {
         app.add_files(paths);
     }
 }
 
 /// Add Folder: pick a folder and load its audio files, with or without
 /// subfolders.
-fn pick_folder(app: &mut Mp3rgainApp, recursive: bool) {
-    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+fn pick_folder(app: &mut Mp3rgainApp, ctx: &egui::Context, recursive: bool) {
+    if let Some(folder) = crate::platform::pick_folder(ctx, recursive) {
         app.add_folder(folder, recursive);
     }
 }
@@ -400,10 +397,10 @@ fn render_drop_zone(app: &mut Mp3rgainApp, ui: &mut egui::Ui) {
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             if widgets::primary_button(ui, tr!("Add Files")).clicked() {
-                pick_files(app);
+                pick_files(app, ui.ctx());
             }
             if ui.button(tr!("Add Folder")).clicked() {
-                pick_folder(app, true);
+                pick_folder(app, ui.ctx(), true);
             }
         },
     );

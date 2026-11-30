@@ -1,17 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[macro_use]
-extern crate tr;
-
-mod app;
-mod fonts;
-mod i18n;
-mod panic_hook;
-mod startup;
-mod ui;
-mod worker;
-
-use app::Mp3rgainApp;
+use mp3rgui::app::Mp3rgainApp;
+use mp3rgui::{panic_hook, startup};
 
 fn main() {
     panic_hook::install();

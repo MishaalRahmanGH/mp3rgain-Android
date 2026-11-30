@@ -1,0 +1,28 @@
+[package]
+name = "mp3rgui-android"
+version = "3.17.2"
+edition = "2021"
+license = "MIT"
+description = "Android desktop (Googlebook) native host for mp3rgui"
+
+[lib]
+name = "mp3rgui_android"
+crate-type = ["cdylib"]
+
+[dependencies]
+android_logger = "0.14"
+egui = { version = "0.31", features = ["persistence"] }
+egui_glow = { version = "0.31", default-features = false }
+glow = "0.16"
+jni = "0.21"
+libc = "0.2"
+log = "0.4"
+mp3rgui = { path = "../../mp3rgui", default-features = false }
+ron = "0.8"
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

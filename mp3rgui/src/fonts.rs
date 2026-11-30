@@ -59,7 +59,16 @@ const CANDIDATES: &[(Lang, &str)] = &[
     (Lang::Ko, "malgun.ttf"),
 ];
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "android")]
+const CANDIDATES: &[(Lang, &str)] = &[
+    (Lang::Ja, "/system/fonts/NotoSansCJK-Regular.ttc"),
+    (Lang::Zh, "/system/fonts/NotoSansCJK-Regular.ttc"),
+    (Lang::Ko, "/system/fonts/NotoSansCJK-Regular.ttc"),
+    (Lang::Ja, "/system/fonts/NotoSerifCJK-Regular.ttc"),
+    (Lang::Ja, "/system/fonts/DroidSansFallback.ttf"),
+];
+
+#[cfg(not(any(target_os = "macos", windows, target_os = "android")))]
 const CANDIDATES: &[(Lang, &str)] = &[
     (
         Lang::Ja,
@@ -200,7 +209,7 @@ fn fallback_candidates(locale: &str) -> Vec<PathBuf> {
         paths.push(PathBuf::from(path));
     }
     let preferred = lang_from_locale(locale);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "android")))]
     paths.extend(fontconfig_match(preferred));
     paths.extend(ordered_static_candidates(preferred));
     paths
@@ -251,7 +260,7 @@ fn lang_from_locale(locale: &str) -> Lang {
 /// Ask fontconfig which file it would use for the language. Returns the
 /// path only when fontconfig actually found a font declaring that language,
 /// so a Latin-only system does not get DejaVu loaded twice for nothing.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "android")))]
 fn fontconfig_match(preferred: Lang) -> Option<PathBuf> {
     let lang = match preferred {
         Lang::Ja => "ja",

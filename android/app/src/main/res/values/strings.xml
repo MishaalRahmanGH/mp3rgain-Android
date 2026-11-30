@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">mp3rgain</string>
+    <string name="shortcuts_group_file">File &amp; Selection</string>
+    <string name="shortcut_add_files">Add Files</string>
+    <string name="shortcut_select_all">Select All</string>
+    <string name="shortcut_remove_selected">Remove Selected</string>
+    <string name="shortcut_clear_selection">Clear Selection</string>
+</resources>

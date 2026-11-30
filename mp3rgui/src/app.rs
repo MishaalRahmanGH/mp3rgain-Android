@@ -1,3 +1,4 @@
+use crate::platform::PlatformBridge;
 use crate::worker::{
     self, ApplyJob, ApplyOptionsUi, GainPhrase, StoredTagsView, WorkerEvent, WorkerHandle,
 };
@@ -8,9 +9,11 @@ use mp3rgain::{
     apply_gain_to_peak, db_to_steps, read_album_tags, would_clip, AacAlbumInfo, AlbumLabel,
     AlbumTags, Bitrate, BitrateMode, Channel, ReleaseKey, StoredAlbumValues,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
+use std::sync::Arc;
 
 #[derive(Default, Clone, PartialEq)]
 pub enum FileStatus {
@@ -105,6 +108,9 @@ pub struct RowDisplay {
 pub struct FileEntry {
     pub path: PathBuf,
     pub filename: String,
+    /// Human-readable path shown in the Path/File column and tooltip when
+    /// `path` is a host-managed local staging copy (e.g. Android SAF).
+    pub display_path: Option<String>,
     pub status: FileStatus,
     /// What we know about the audio, from analysis or stored tags. `None`
     /// leaves every numeric column empty.
@@ -133,6 +139,14 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    /// Path shown in the Path/File column and hover tooltip.
+    pub fn display_path(&self) -> Cow<'_, str> {
+        match &self.display_path {
+            Some(s) => Cow::Borrowed(s.as_str()),
+            None => self.path.to_string_lossy(),
+        }
+    }
+
     /// Whether the row carries a fresh ReplayGain analysis (as opposed to
     /// values imported from tags, a headroom scan, or nothing).
     pub fn is_analyzed(&self) -> bool {
@@ -569,7 +583,7 @@ pub enum AlbumGrouping {
 /// memory (e.g. table column widths) are persisted by eframe automatically;
 /// this only carries the app-specific toggles.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct PersistedSettings {
+pub struct PersistedSettings {
     apply_options: ApplyOptionsUi,
     target_volume: f64,
     // `serde(default)` so settings saved by older builds (which lack these
@@ -609,6 +623,7 @@ impl Default for PersistedSettings {
 }
 
 /// Storage key for [`PersistedSettings`].
+#[cfg(feature = "desktop")]
 const SETTINGS_KEY: &str = "mp3rgui_settings";
 
 pub struct Mp3rgainApp {
@@ -703,9 +718,14 @@ pub struct Mp3rgainApp {
     /// (issue #302). Consumed by `pump_worker_events` when the analysis
     /// worker exits; cleared on cancel.
     pending_apply: Option<PendingApply>,
+
+    /// Optional per-window host bridge (installed on Android for SAF staging,
+    /// clean display paths, and file manager reveal).
+    bridge: Option<Arc<dyn PlatformBridge>>,
 }
 
 impl Mp3rgainApp {
+    #[cfg(feature = "desktop")]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         // Restore the user's checkboxes / target from the previous session
         // (issue #202). Window geometry + column widths are handled by eframe.
@@ -713,12 +733,19 @@ impl Mp3rgainApp {
             .storage
             .and_then(|s| eframe::get_value(s, SETTINGS_KEY))
             .unwrap_or_default();
+        Self::new_with_settings(&cc.egui_ctx, settings)
+    }
+
+    /// Construct the application for any `egui::Context` (desktop or Android)
+    /// using previously persisted settings.
+    pub fn new_with_settings(ctx: &egui::Context, settings: PersistedSettings) -> Self {
         crate::i18n::apply(settings.ui_language.as_deref());
         crate::fonts::install(
-            &cc.egui_ctx,
+            ctx,
             &crate::i18n::font_locale(settings.ui_language.as_deref()),
         );
-        crate::ui::theme::install(&cc.egui_ctx);
+        crate::ui::theme::install(ctx);
+        let bridge = crate::platform::bridge_of(ctx);
         Self {
             files: Vec::new(),
             target_volume: settings.target_volume,
@@ -751,6 +778,40 @@ impl Mp3rgainApp {
             use_stored_tags: settings.use_stored_tags,
             ui_language: settings.ui_language,
             pending_apply: None,
+            bridge,
+        }
+    }
+
+    /// Snapshot persistable settings for storage on pause / shutdown.
+    pub fn settings_snapshot(&self) -> PersistedSettings {
+        PersistedSettings {
+            apply_options: self.apply_options,
+            target_volume: self.target_volume,
+            show_filename_only: self.show_filename_only,
+            album_grouping: self.album_grouping,
+            single_album: false,
+            analysis_mode: self.analysis_mode,
+            use_stored_tags: self.use_stored_tags,
+            ui_language: self.ui_language.clone(),
+        }
+    }
+
+    /// Advance workers and render one frame of the UI.
+    pub fn update_ui(&mut self, ctx: &egui::Context) {
+        self.pump_worker_events(ctx);
+        // Kick off an automatic stored-tag read for freshly imported files
+        // once any prior worker has finished (issue #203).
+        self.start_import_scan(ctx);
+        crate::ui::render(self, ctx);
+    }
+
+    /// Re-apply system locale when the OS locale changes at runtime (e.g.
+    /// Android `onConfigurationChanged`).
+    pub fn refresh_system_locale(&mut self, ctx: &egui::Context) {
+        if self.ui_language.is_none() {
+            crate::i18n::apply(None);
+            let font_locale = crate::i18n::font_locale(None);
+            crate::fonts::install(ctx, &font_locale);
         }
     }
 
@@ -909,9 +970,11 @@ impl Mp3rgainApp {
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let display_path = self.bridge.as_ref().and_then(|b| b.display_path(&path));
                 self.files.push(FileEntry {
                     path,
                     filename,
+                    display_path,
                     ..Default::default()
                 });
                 added += 1;
@@ -951,8 +1014,20 @@ impl Mp3rgainApp {
                 *flag = true;
             }
         }
+        let mut removed_paths = Vec::new();
         let mut flags = remove.into_iter();
-        self.files.retain(|_| !flags.next().unwrap_or(false));
+        self.files.retain(|entry| {
+            let drop = flags.next().unwrap_or(false);
+            if drop {
+                removed_paths.push(entry.path.clone());
+            }
+            !drop
+        });
+        if !removed_paths.is_empty() {
+            if let Some(bridge) = self.bridge.as_ref() {
+                bridge.on_files_removed(&removed_paths);
+            }
+        }
         self.selected_indices.clear();
         // Removing rows shifts indices, so the anchor and any queued import
         // scan are stale.
@@ -964,6 +1039,12 @@ impl Mp3rgainApp {
     pub fn clear_files(&mut self) {
         if self.is_processing() {
             return;
+        }
+        if let Some(bridge) = self.bridge.as_ref() {
+            let removed_paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+            if !removed_paths.is_empty() {
+                bridge.on_files_removed(&removed_paths);
+            }
         }
         self.files.clear();
         self.selected_indices.clear();
@@ -1059,7 +1140,10 @@ impl Mp3rgainApp {
     /// Best-effort: failures land in `status_message` so the user gets a hint
     /// instead of a silent no-op.
     pub fn reveal_in_file_manager(&mut self, path: &Path) {
-        let result = open_in_file_manager(path);
+        let result = match self.bridge.as_ref() {
+            Some(bridge) => bridge.open_in_file_manager(path),
+            None => open_in_file_manager(path),
+        };
         if let Err(msg) = result {
             self.status_message = tr!("Could not open file location: {}", msg);
         }
@@ -1977,28 +2061,16 @@ fn open_in_file_manager(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "desktop")]
 impl eframe::App for Mp3rgainApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.pump_worker_events(ctx);
-        // Kick off an automatic stored-tag read for freshly imported files
-        // once any prior worker has finished (issue #203).
-        self.start_import_scan(ctx);
-        crate::ui::render(self, ctx);
+        self.update_ui(ctx);
     }
 
     /// Persist the user's settings (issue #202). Called by eframe on the
     /// auto-save timer and on shutdown.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let settings = PersistedSettings {
-            apply_options: self.apply_options,
-            target_volume: self.target_volume,
-            show_filename_only: self.show_filename_only,
-            album_grouping: self.album_grouping,
-            single_album: false,
-            analysis_mode: self.analysis_mode,
-            use_stored_tags: self.use_stored_tags,
-            ui_language: self.ui_language.clone(),
-        };
+        let settings = self.settings_snapshot();
         eframe::set_value(storage, SETTINGS_KEY, &settings);
     }
 }

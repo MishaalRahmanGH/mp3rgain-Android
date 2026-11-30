@@ -350,7 +350,12 @@ pub fn spawn_album_analysis(
             if merged_releases {
                 merged_groups += 1;
             }
-            let album_label = label.as_ref().map(ToString::to_string);
+            let album_label = label.as_ref().map(|l| match l {
+                mp3rgain::AlbumLabel::Directory(dir) => {
+                    crate::platform::display_dir(&ctx, dir).unwrap_or_else(|| l.to_string())
+                }
+                _ => l.to_string(),
+            });
             let paths: Vec<PathBuf> = group.iter().map(|(_, p)| p.clone()).collect();
             let original_indices: Vec<usize> = group.iter().map(|(i, _)| *i).collect();
             let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
@@ -518,6 +523,24 @@ pub fn spawn_apply(
                 };
                 match result {
                     Ok(report) => {
+                        if !ui_opts.dry_run {
+                            if let Err(msg) = crate::platform::sync_modified_file(
+                                &ctx,
+                                &job.path,
+                                ui_opts.preserve_timestamp,
+                            ) {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                send(
+                                    &tx,
+                                    &ctx,
+                                    WorkerEvent::FileApplyFailed {
+                                        idx: job.idx,
+                                        message: msg,
+                                    },
+                                );
+                                return;
+                            }
+                        }
                         if album_member {
                             album_members
                                 .lock()
@@ -590,7 +613,10 @@ pub fn spawn_apply(
             // A second write after the apply restored the mtime, so Preserve
             // mtime has to restore it again (issue #436).
             let minmax_errors = write_album_minmax_with_options(&entries, &minmax_opts);
+            let mut failed_minmax: std::collections::HashSet<&Path> =
+                std::collections::HashSet::new();
             for (path, e) in minmax_errors {
+                failed_minmax.insert(path);
                 applied.fetch_sub(1, Ordering::Relaxed);
                 errors.fetch_add(1, Ordering::Relaxed);
                 send(
@@ -604,6 +630,34 @@ pub fn spawn_apply(
                         ),
                     },
                 );
+            }
+            if entries.iter().any(|(_, range)| range.is_some()) {
+                for &(path, _) in &entries {
+                    if failed_minmax.contains(path) {
+                        continue;
+                    }
+                    if replaygain::AudioFileType::from_path(path) == replaygain::AudioFileType::Aac
+                    {
+                        continue;
+                    }
+                    if let Err(e) =
+                        crate::platform::sync_modified_file(&ctx, path, ui_opts.preserve_timestamp)
+                    {
+                        applied.fetch_sub(1, Ordering::Relaxed);
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        send(
+                            &tx,
+                            &ctx,
+                            WorkerEvent::FileApplyFailed {
+                                idx: album_members[path].0,
+                                message: tr!(
+                                    "Gain applied, but MP3GAIN_ALBUM_MINMAX was not written: {e}",
+                                    e
+                                ),
+                            },
+                        );
+                    }
+                }
             }
         }
 
@@ -671,6 +725,19 @@ pub fn spawn_undo(
                     Ok(_) => {
                         if let Some(mtime) = original_mtime {
                             restore_timestamp(&path, mtime);
+                        }
+                        if let Err(msg) = crate::platform::sync_modified_file(
+                            &ctx,
+                            &path,
+                            ui_opts.preserve_timestamp,
+                        ) {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            send(
+                                &tx,
+                                &ctx,
+                                WorkerEvent::FileApplyFailed { idx, message: msg },
+                            );
+                            return;
                         }
                         undone.fetch_add(1, Ordering::Relaxed);
                         send(&tx, &ctx, WorkerEvent::FileUndone { idx, steps_undone });
@@ -752,6 +819,17 @@ pub fn spawn_delete_tags(
                     Ok(()) => {
                         if let Some(m) = original_mtime {
                             restore_timestamp(&path, m);
+                        }
+                        if let Err(msg) =
+                            crate::platform::sync_modified_file(&ctx, &path, preserve_timestamp)
+                        {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            send(
+                                &tx,
+                                &ctx,
+                                WorkerEvent::FileApplyFailed { idx, message: msg },
+                            );
+                            return;
                         }
                         deleted.fetch_add(1, Ordering::Relaxed);
                         send(&tx, &ctx, WorkerEvent::TagsDeleted { idx });

@@ -37,7 +37,9 @@ pub fn resolved_locale(choice: Option<&str>) -> String {
 }
 
 fn system_locale() -> Option<String> {
-    sys_locale::get_locale().map(|raw| gettext_code(&raw))
+    crate::platform::system_locale_override()
+        .or_else(sys_locale::get_locale)
+        .map(|raw| gettext_code(&raw))
 }
 
 /// `pt-BR` and `pt_BR.UTF-8` both become `pt_BR`.

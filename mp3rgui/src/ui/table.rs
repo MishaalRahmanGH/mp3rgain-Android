@@ -148,7 +148,7 @@ fn path_job(
     let p = theme::palette(ui);
     let font = egui::TextStyle::Body.resolve(ui.style());
     let mut job = egui::text::LayoutJob::default();
-    let full = file.path.to_string_lossy();
+    let full = file.display_path();
     let (dir, name) = match full.strip_suffix(file.filename.as_str()) {
         _ if filename_only => ("", file.filename.as_str()),
         Some(dir) => (dir, file.filename.as_str()),
@@ -413,7 +413,7 @@ pub fn render(app: &mut Mp3rgainApp, ui: &mut egui::Ui) {
                     // Issue #223: optionally show just the file name; the
                     // full path stays on hover either way.
                     ui.label(path_job(ui, file, app.show_filename_only))
-                        .on_hover_text(file.path.to_string_lossy());
+                        .on_hover_text(file.display_path());
                 });
                 let d = file.display(target, mode);
                 row.col(|ui| {

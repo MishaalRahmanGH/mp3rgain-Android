@@ -19,10 +19,10 @@ pub fn render(app: &mut Mp3rgainApp, ctx: &egui::Context) {
                     step_badge(ui, 1);
                     ui.add_enabled_ui(idle, |ui| {
                         if ui.button(format!("➕  {}", tr!("Add Files"))).clicked() {
-                            super::pick_files(app);
+                            super::pick_files(app, ctx);
                         }
                         if ui.button(format!("🗁  {}", tr!("Add Folder"))).clicked() {
-                            super::pick_folder(app, true);
+                            super::pick_folder(app, ctx, true);
                         }
                     });
                     next_step(ui);

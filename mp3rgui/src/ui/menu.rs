@@ -68,15 +68,15 @@ fn file_menu(app: &mut Mp3rgainApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             .add(egui::Button::new(tr!("Add Files...")).shortcut_text(shortcut))
             .clicked()
         {
-            super::pick_files(app);
+            super::pick_files(app, ctx);
             ui.close_menu();
         }
         if ui.button(tr!("Add Folder...")).clicked() {
-            super::pick_folder(app, false);
+            super::pick_folder(app, ctx, false);
             ui.close_menu();
         }
         if ui.button(tr!("Add Folder (with subfolders)...")).clicked() {
-            super::pick_folder(app, true);
+            super::pick_folder(app, ctx, true);
             ui.close_menu();
         }
         ui.separator();
